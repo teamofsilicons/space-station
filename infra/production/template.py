@@ -90,7 +90,7 @@ rm -rf /tmp/aws /tmp/awscli.zip
 """
 for name, size in [("Api", 64), ("Clickhouse", 128)]:
     add(name + "Instance", "AWS::EC2::Instance", {
-        "ImageId": ref("AmiId"), "InstanceType": "t4g.large", "SubnetId": ref("SubnetId"),
+        "ImageId": ref("AmiId"), "InstanceType": "t4g.small", "SubnetId": ref("SubnetId"),
         "SecurityGroupIds": [ref(name + "SecurityGroup")], "IamInstanceProfile": ref(name + "Profile"),
         "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1},
         "Monitoring": False,
