@@ -19,20 +19,30 @@ pub const BLOB: usize = 1 << 20;
 /// Parsed batches waiting in this process, and rows waiting in Redis: past either, callers wait.
 const IN_FLIGHT: usize = 64 << 20;
 const STAGED_MAX: usize = 256 << 20;
+/// Everything Redis holds, on a host of 2 GB it shares with Postgres and this process.
+const REDIS_MAX: usize = 640 << 20;
 /// How long a caller waits before its daemon is told to come back; daemons give up at 30 s.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// ARGV is the cap, the number of blobs, the blobs, then a 16-byte record id per row. Ids live in
-/// one set per 100 s. Every set back to `dedup:oldest` is asked, which the flusher moves up as rows
+/// ARGV is the two caps, the number of blobs, the blobs, then a 16-byte record id per row. Ids live
+/// in one set per 100 s. Every set back to `dedup:oldest` is asked, which the flusher moves up as rows
 /// land and keeps at least three sets back: a repeat is caught for five minutes and, however long
 /// ClickHouse is away, until it has the first one. A group holding repeats is not staged: the
-/// answer is their positions, and the caller tries again without them. `{-1}` means full.
+/// answer is their positions, and the caller tries again without them. `{-1}` means full;
+/// with nothing left in `staging` that is the ids' doing, and the ones older than five minutes go.
 static SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
-        "if tonumber(redis.call('GET', KEYS[2]) or 0) > tonumber(ARGV[1]) then return {-1} end \
-         local first = 3 + ARGV[2] \
+        "local first = 4 + ARGV[3] \
          local now = math.floor(redis.call('TIME')[1] / 100) \
          local oldest = math.min(redis.call('GET', KEYS[3]) or now - 3, now - 3) \
+         local used = string.match(redis.call('INFO', 'memory'), 'used_memory:(%d+)') \
+         if tonumber(redis.call('GET', KEYS[2]) or 0) > tonumber(ARGV[1]) or tonumber(used) > tonumber(ARGV[2]) then \
+           if redis.call('EXISTS', KEYS[1]) == 0 then \
+             for set = oldest, now - 4 do redis.call('UNLINK', 'dedup:' .. set) end \
+             redis.call('SET', KEYS[3], now - 3) \
+           end \
+           return {-1} \
+         end \
          local seen = {} \
          for i = first, #ARGV, 1000 do \
            for set = oldest, now do \
@@ -42,7 +52,7 @@ static SCRIPT: LazyLock<Script> = LazyLock::new(|| {
          end \
          if #seen > 0 then return seen end \
          local bytes = 0 \
-         for i = 3, first - 1 do redis.call('RPUSH', KEYS[1], ARGV[i]) bytes = bytes + #ARGV[i] end \
+         for i = 4, first - 1 do redis.call('RPUSH', KEYS[1], ARGV[i]) bytes = bytes + #ARGV[i] end \
          redis.call('INCRBY', KEYS[2], bytes) \
          for i = first, #ARGV, 1000 do \
            redis.call('SADD', 'dedup:' .. now, unpack(ARGV, i, math.min(i + 999, #ARGV))) \
@@ -136,7 +146,7 @@ async fn commit(redis: &mut ConnectionManager, group: &[Batch]) -> RedisResult<V
     while !rows.is_empty() {
         let blobs = pack(rows.iter().map(|(_, line)| line.json.as_str()));
         let mut call = SCRIPT.key("staging");
-        call.key("staging:bytes").key("dedup:oldest").arg(STAGED_MAX).arg(blobs.len()).arg(blobs);
+        call.key("staging:bytes").key("dedup:oldest").arg(STAGED_MAX).arg(REDIS_MAX).arg(blobs.len()).arg(blobs);
         for (_, line) in &rows {
             call.arg(line.id.as_bytes().as_slice());
         }

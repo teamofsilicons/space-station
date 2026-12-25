@@ -1,9 +1,10 @@
 //! Trigger fan-out. Subscriptions and notifications register `(org, table, where)` with a
 //! channel; after a flush each distinct registration gets one answer for everyone who holds it.
 //! Without a `where`, new rows are the answer; with one, `trigger_sql` is probed over
-//! `(from, to]`. Flushes that land while probes run are folded into the next round, so a slow
-//! ClickHouse makes hits later, never lost. A `where` that fails at run time is a `dev_errors`
-//! row for its account, at most once a minute.
+//! `(from, to]`. Accounts are answered side by side, each one probe at a time, so a slow `where`
+//! holds up its own account only. Flushes that land while probes run are folded into the account's
+//! next round, so a slow ClickHouse makes hits later, never lost. A `where` that fails at run time
+//! is a `dev_errors` row for its account, at most once a minute.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,9 +12,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
-use futures_util::stream::iter;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -21,8 +21,8 @@ use crate::http::AppState;
 use crate::store::{ChError, Flushed};
 use crate::{dev_errors, lock, sql};
 
-/// Probes in flight: they share ClickHouse with everyone's queries.
-const PROBES: usize = 2;
+/// Probes in flight, one of any account: they share ClickHouse with everyone's queries.
+static PROBES: Semaphore = Semaphore::const_new(2);
 
 /// A flush `(from, to]` of `table` held a row matching `where_`.
 #[derive(Debug, Clone)]
@@ -48,11 +48,15 @@ pub struct Registry {
 }
 
 type Senders = Vec<(u64, UnboundedSender<Hit>)>;
+/// What landed and is not answered yet, by account and table.
+type Landed = HashMap<String, HashMap<String, (u64, u64)>>;
 
 #[derive(Default)]
 struct Inner {
     /// By (org, table), then by `where`.
     subs: HashMap<(String, String), HashMap<Option<String>, Senders>>,
+    /// Holds an account for as long as someone is answering it.
+    landed: Landed,
     /// When a `where` was last reported to `dev_errors`.
     reported: HashMap<Key, Instant>,
 }
@@ -96,16 +100,23 @@ impl Registry {
         Registration { registry: self.clone(), key, id }
     }
 
-    /// The distinct `where`s registered for each flushed table, each with what to probe.
-    fn watching(&self, flushes: HashMap<(String, String), (u64, u64)>) -> Vec<(Key, u64, u64)> {
-        let inner = lock(&self.inner);
+    /// The distinct `where`s to answer for what has landed for `org` since the last round, each with
+    /// what to probe; `None` ends the rounds.
+    fn round(&self, org: &str) -> Option<Vec<(Key, u64, u64)>> {
+        let mut inner = lock(&self.inner);
+        let tables = std::mem::take(inner.landed.get_mut(org)?);
+        if tables.is_empty() {
+            inner.landed.remove(org);
+            return None;
+        }
         let mut keys = Vec::new();
-        for ((org, table), (from, to)) in flushes {
-            let key = |where_: &Option<String>| Key { org: org.clone(), table: table.clone(), where_: where_.clone() };
-            let wheres = inner.subs.get(&(org.clone(), table.clone())).into_iter().flat_map(HashMap::keys);
+        for (table, (from, to)) in tables {
+            let key = |where_: &Option<String>| Key { org: org.into(), table: table.clone(), where_: where_.clone() };
+            let wheres = inner.subs.get(&(org.to_owned(), table.clone())).into_iter().flat_map(HashMap::keys);
             keys.extend(wheres.map(|w| (key(w), from, to)));
         }
-        keys
+        keys.sort_by_key(|(key, ..)| key.where_.is_some()); // those without one need no probe
+        Some(keys)
     }
 
     fn hit(&self, key: Key, from: u64, to: u64) {
@@ -123,26 +134,40 @@ pub fn start(state: AppState) {
     tokio::spawn(async move {
         let mut flushes = state.store.flushed.subscribe();
         loop {
-            let mut landed = HashMap::new();
             match flushes.recv().await {
-                Ok(first) => fold(&mut landed, &first),
+                Ok(landed) => {
+                    for org in fold(&mut lock(&state.triggers.inner).landed, &landed) {
+                        tokio::spawn(answer(state.clone(), org));
+                    }
+                }
                 Err(RecvError::Lagged(n)) => tracing::warn!("trigger fan-out skipped {n} flushes"),
                 Err(RecvError::Closed) => return,
             }
-            while let Ok(next) = flushes.try_recv() {
-                fold(&mut landed, &next);
-            }
-            let keys = state.triggers.watching(landed);
-            iter(keys).for_each_concurrent(PROBES, |(key, from, to)| probe(&state, key, from, to)).await;
         }
     });
 }
 
-/// One `(from, to]` per table, however many flushes it took.
-fn fold(landed: &mut HashMap<(String, String), (u64, u64)>, flushes: &[Flushed]) {
+/// One `(from, to]` per table, however many flushes it took. Returns the accounts that had nothing
+/// waiting, which nobody is answering.
+fn fold(landed: &mut Landed, flushes: &[Flushed]) -> Vec<String> {
+    let mut idle = Vec::new();
     for f in flushes {
-        let span = landed.entry((f.org.clone(), f.table.clone())).or_insert((f.from, f.to));
+        let tables = landed.entry(f.org.clone()).or_insert_with(|| {
+            idle.push(f.org.clone());
+            HashMap::new()
+        });
+        let span = tables.entry(f.table.clone()).or_insert((f.from, f.to));
         *span = (span.0.min(f.from), span.1.max(f.to));
+    }
+    idle
+}
+
+/// One account's rounds, one probe after the other, until nothing more has landed for it.
+async fn answer(state: AppState, org: String) {
+    while let Some(keys) = state.triggers.round(&org) {
+        for (key, from, to) in keys {
+            probe(&state, key, from, to).await;
+        }
     }
 }
 
@@ -152,7 +177,10 @@ async fn probe(state: &AppState, key: Key, from: u64, to: u64) {
             Ok(sql) => sql,
             Err(e) => return report(state, &key, &e.to_string()).await,
         };
-        match state.store.ch.query_org(&key.org, &sql).await {
+        let turn = PROBES.acquire().await;
+        let answer = state.store.ch.query_org(&key.org, &sql).await;
+        drop(turn);
+        match answer {
             Ok(rows) if rows.is_empty() => return,
             Ok(_) => {}
             Err(ChError::Http { message, .. }) => return report(state, &key, &message).await,
@@ -183,16 +211,18 @@ mod tests {
     #[test]
     fn flushes_fold_into_one_span_per_table_and_reach_who_registered() {
         let flush = |table: &str, from, to| Flushed { org: "acme".into(), table: table.into(), from, to };
-        let mut landed = HashMap::new();
-        fold(&mut landed, &[flush("a", 0, 5), flush("b", 2, 3)]);
-        fold(&mut landed, &[flush("a", 5, 9)]);
         let registry = Arc::new(Registry::default());
         let (tx, mut hits) = tokio::sync::mpsc::unbounded_channel();
         let all = registry.register("acme", "a", None, tx.clone());
         let same = registry.register("acme", "a", None, tx.clone());
         let _elsewhere = registry.register("other", "a", None, tx);
-        let mut keys = registry.watching(landed);
+        let land = |flushes: &[Flushed]| fold(&mut lock(&registry.inner).landed, flushes);
+        assert_eq!(land(&[flush("a", 0, 5), flush("b", 2, 3)]), ["acme"]);
+        assert!(land(&[flush("a", 5, 9)]).is_empty(), "somebody is answering it");
+        let mut keys = registry.round("acme").unwrap();
         assert_eq!(keys.len(), 1, "two registrations, one probe; another account's table is not theirs");
+        assert!(registry.round("acme").is_none() && registry.round("other").is_none());
+        assert_eq!(land(&[flush("a", 9, 10)]), ["acme"], "the next flush starts over");
         let (key, from, to) = keys.remove(0);
         registry.hit(key.clone(), from, to);
         assert!((0..2).all(|_| hits.try_recv().is_ok_and(|h| (h.from, h.to) == (0, 9))));

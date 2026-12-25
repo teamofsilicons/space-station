@@ -119,7 +119,10 @@ and are left out. A description that is too large or not an object becomes
 the web app's docs, `web.md` and `rust.md`.
 
 **Backend** (`backend::ingest`). Keys resolve through an in-memory `sha256 → (namespace, table)` map
-(refreshed from Postgres on miss and every 60 s), requiring an active account owner; `metadata.table_id` is ignored. Per record:
+(refreshed from Postgres on miss and every 60 s), requiring an active account owner; `metadata.table_id` is ignored. A key of
+the wrong shape is unknown without a read, and a batch that needs more than 64 reads gets no ack: what was read is
+remembered, so its resend gets further. Half of an escaped character (`\ud83d` alone) becomes `\ufffd`, since ClickHouse
+refuses the row otherwise. Per record:
 byte bound (≤ 264 KB for the object) and `serde_json` parse → `size_exceeded`/`invalid`. In a batch
 marked `resend` — some record was first sent more than four minutes ago, or nobody knows when —
 the ids ClickHouse already holds are `duplicate` too: `(event_ts_ms, record_id) IN (…)` goes
@@ -135,7 +138,8 @@ asked. The flusher moves that forward when it has emptied `staging`, always keep
 repeat is caught here until ClickHouse has the first one, and by `resend` after that, so a record is
 stored once however late its second copy comes. When a group holds repeats the script writes nothing
 and names them, and the group goes again without them. Backpressure: at most 64 MB of parsed
-batches wait in the process and 256 MB of rows in Redis (`staging:bytes`); past either a batch is
+batches wait in the process, 256 MB of rows in Redis (`staging:bytes`) and 640 MB of anything there (its
+`used_memory`; once every row has landed, record ids older than five minutes go to make room); past any a batch is
 held for up to 20 s, inside the daemon's 30 s ack timeout, and then refused, so what does not fit
 stays in the daemons' spools.
 
@@ -178,7 +182,7 @@ Connection and timeout errors retry the same flush every second. A flush ClickHo
 for is tried three times, then, once a read shows none of it landed, given up for one half its
 size; the size doubles back with every success. An HTTP 4xx splits the flush in halves, each under
 its own token, until the rows at fault stand alone: those go to `RPUSH dead` with a `dev_errors`
-row for their account. One INSERT at a time, so `Flushed.to` is monotonic per (org, table). This
+row for their account, and `dead` keeps the newest 1,000. One INSERT at a time, so `Flushed.to` is monotonic per (org, table). This
 is the only place cursors are assigned.
 
 ## Storage
@@ -264,6 +268,7 @@ notification_versions(id, notification, def jsonb {name, description, triggers, 
                       created_by, created_at)
 notification_events(id bigserial, notification, org, dedup_key, text, metadata jsonb, created_at)   -- append only
 webhooks(id, org, url, secret_enc, actor null, created_by, created_at)   -- actor set = a silicon's own delivery webhook
+deliveries(id bigserial, event → notification_events.id, webhook → webhooks.id, attempts, due_at)   -- still to be sent; gone once settled
 api_keys(id, org, owner_uuid, key_hash, scopes text[], created_by, created_at, last_used_at)
 account_sessions(id_hash, account_uuid, actor, kind, access_token_enc, refresh_token_enc,
                  access_expires_at, expires_at, checked_at, browser_group, secret_enc, world, created_at)
@@ -347,8 +352,9 @@ access. Liveness is protocol ping/pong (20 s).
 gets one answer: without a `where`, new rows are the answer; with one, `SELECT 1 FROM t WHERE
 cursor > from AND cursor <= to AND (where) LIMIT 1` through the guard. A hit calls every `on_hit`:
 subscriptions send `trigger`, notifications arm a timer, cron is a timer calling the same
-`on_hit`. Flushes that land while probes run are folded into the next round's `(from, to]`, and a
-probe ClickHouse could not answer counts as a hit.
+`on_hit`. Accounts are answered side by side, each one probe at a time and two in all, so a slow
+`where` holds up its own account only. Flushes that land while probes run are folded into the
+account's next round's `(from, to]`, and a probe ClickHouse could not answer counts as a hit.
 
 `state`: stored only when the window belongs to the sender's account, `version` equals the
 window's current published version name, and `json` ≤ 64 KB; `version: null` (dev) is accepted
@@ -451,7 +457,9 @@ Engine (runs under the engine lease):
   notification; the worker is serial per notification; a hit during a run re-arms;
 - a run executes `sql` with `restrict {t: {from: cursors[t]}}` for every trigger table (the server
   fills `to` with the watermark at run time) and on success advances `cursors` to the echoed
-  watermarks; a SQL error leaves cursors unchanged and writes `dev_errors`. Cron runs `sql`
+  watermarks; a SQL error leaves cursors unchanged and writes `dev_errors`. A delta that is too much for
+  one query (rows, bytes, time or memory) is read in parts, halved until they fit; one record no answer can hold is a
+  `dev_errors` row and passed over. Cron runs `sql`
   unrestricted. Docs: *with table triggers the sql sees only rows newer than the notification's
   cursors; use a schedule trigger for snapshot-style checks*;
 - on create, and on `enabled` false → true, `cursors` are reset to the current watermarks. On boot
@@ -472,7 +480,8 @@ Engine (runs under the engine lease):
   `X-Space-Station-Notification`, `X-Space-Station-Timestamp` (unix seconds),
   `X-Space-Station-Signature: v1=<hex hmac_sha256(secret, "{seconds}.{raw body}")>`. Attempts at
   0 s, 10 s, 60 s with the same event id; any 2xx within 10 s is success; the final failure is a
-  `dev_errors` row. Webhook URLs are validated on write and on send (`invalid_url`): **https
+  `dev_errors` row. Each is a `deliveries` row written in the statement that stores the event, so a restart loses none and
+  at worst repeats one; every webhook is served on its own, eight events at once. Webhook URLs are validated on write and on send (`invalid_url`): **https
   only**, no userinfo, the resolved IP refused if loopback / RFC1918 / link-local / ULA / metadata /
   reserved, including an IPv4 address carried in IPv6 (mapped, translated, NAT64, 6to4).
   `SS_ALLOW_PRIVATE_WEBHOOKS` relaxes the address rule and permits `http://` **only to a
@@ -503,7 +512,7 @@ Processor code runs without browser cookies or credentials. Renderer iframes rec
 
 Silicon Apps distributes native CLI packages described by `apps.yaml` and owns package updates. `accounts --json` and `login status --json` expose the required discovery contract. The backend is a prebuilt native AWS service, and Vercel serves the frontend. See [release publishing](../infra/apps/README.md) and [production operations](../infra/production/README.md).
 
-Verification uses builds, live smoke checks, a few unit tests beside the code whose mistakes nobody would see, and `scripts/load.py`: a private stack with production's limits, seeded with ten applications, and a generator that plays their daemons and viewers.
+Verification uses builds, live smoke checks, a few unit tests beside the code whose mistakes nobody would see, and `scripts/load.py`: a private stack with production's limits, seeded with ten applications, and a generator that plays their daemons and viewers. `scripts/check.py` starts that stack and checks what the server keeps doing when an account, a webhook or a store misbehaves.
 
 ```
 python3 scripts/load.py up
