@@ -17,6 +17,8 @@ uuid.workspace = true
 sysinfo = { version = "0.38", default-features = false, features = ["system", "disk", "network", "component"] }
 tungstenite = { version = "0.30", default-features = false, features = ["rustls-tls-webpki-roots", "handshake"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

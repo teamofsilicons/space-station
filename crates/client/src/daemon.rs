@@ -22,11 +22,13 @@ use std::{fmt, thread};
 #[cfg(windows)]
 use uds_windows::{UnixListener, UnixStream};
 
+use rustls::crypto::{CryptoProvider, ring};
+use rustls::{ClientConfig, RootCertStore};
 use space_station_shared::limits::BATCH_MAX;
 use space_station_shared::secrets::{parse_table_key, sha256_hex};
 use space_station_shared::wire::{Ack, Code};
 use tungstenite::client::IntoClientRequest;
-use tungstenite::{Bytes, Message, WebSocket, stream::MaybeTlsStream};
+use tungstenite::{Bytes, Connector, Message, WebSocket, client_tls_with_config, stream::MaybeTlsStream};
 use uuid::Uuid;
 
 use crate::spool::{self, Spool};
@@ -347,8 +349,21 @@ fn connect_ws(url: &str) -> Result<Ws, Error> {
     request
         .headers_mut()
         .insert(tungstenite::http::header::USER_AGENT, tungstenite::http::HeaderValue::from_static("space-station"));
-    let (ws, _) = tungstenite::client_tls(request, tcp).map_err(|e| Error::Ws(e.to_string()))?;
+    let (ws, _) = client_tls_with_config(request, tcp, None, Some(Connector::Rustls(tls()?)))
+        .map_err(|e| Error::Ws(e.to_string()))?;
     Ok(ws)
+}
+
+/// The provider the app chose for its process, else ring: rustls itself panics when asked to choose
+/// in an app that has two built in.
+fn tls() -> Result<Arc<ClientConfig>, Error> {
+    let provider = CryptoProvider::get_default().cloned().unwrap_or_else(|| Arc::new(ring::default_provider()));
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Ws(e.to_string()))?
+        .with_root_certificates(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
+        .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 /// One connection, one exchange at a time: a batch and its ack, or on an idle connection a ping and
@@ -456,5 +471,16 @@ mod tests {
 
         connect_ws(&format!("ws://{addr}/api/ws/ingest")).unwrap();
         server.join().unwrap();
+    }
+
+    /// Choosing the process's TLS provider belongs to the app: with two built in, rustls panics
+    /// when a library leaves the choice to it, and this thread would be gone for good.
+    #[test]
+    fn tls_leaves_the_process_default_alone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || drop(listener.accept()));
+        assert!(connect_ws(&format!("wss://{addr}/api/ws/ingest")).is_err());
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
     }
 }

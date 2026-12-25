@@ -79,7 +79,7 @@ pub fn file_kind(s: &str) -> Option<&'static str> {
     if s.len() < 64 {
         return None;
     }
-    if s.starts_with("data:") && s[..s.len().min(160)].contains(";base64,") {
+    if s.starts_with("data:") && s[..floor_char_boundary(s, s.len().min(160))].contains(";base64,") {
         return Some("DATA_URI");
     }
     const MAGIC: &[(&str, &str)] = &[
@@ -109,4 +109,16 @@ pub fn file_kind(s: &str) -> Option<&'static str> {
     let sample = &s.as_bytes()[..s.len().min(4096)];
     let control = sample.iter().filter(|b| b.is_ascii_control() && !matches!(b, b'\n' | b'\r' | b'\t')).count();
     (control * 10 > sample.len()).then_some("BINARY")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_in_any_language_can_start_like_a_data_uri() {
+        let stream = |pad: usize| format!("data: {}{}", "a".repeat(pad), "é".repeat(100));
+        assert!((0..2).all(|pad| file_kind(&stream(pad)).is_none()));
+        assert_eq!(file_kind(&format!("data:image/png;base64,{}", "A".repeat(200))), Some("DATA_URI"));
+    }
 }
