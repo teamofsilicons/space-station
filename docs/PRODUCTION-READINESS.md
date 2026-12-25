@@ -6,10 +6,13 @@ Publisher: `si:tos`; Silicon Apps ID: `spacestation`.
 
 The frontend is Next.js (React, TypeScript) built from Silicon UI components, hosted on Vercel. The backend is a native Rust executable on a private EC2 instance with PostgreSQL and Redis. ClickHouse runs on a second private EC2 instance. The stack is `space-station-production` in `us-east-1`.
 
-## Next release — not deployed
+## Next release — server deployed, packages and website not
 
 What this branch holds beyond 0.5.1, for the release notes: Rust shared/client/CLI 0.6.0, browser package 0.2.0, Space Window runtime 0.2.1, and the server that goes with them.
 
+- The server went live on 2026-12-25 (`59256cf`), after a PostgreSQL and a ClickHouse backup that day. All 9,054,483 records kept the same checksum, every PostgreSQL count matched, and migration 0012 and the new records layout applied at start. The website and the packages are still the previous release.
+- The outage before it (2026-12-24 to 25) was ClickHouse's own `system.*_log` tables: 40 GB of them left no memory for queries. They were removed and `/etc/clickhouse-server/config.d/log-retention.xml` now keeps 3 days. That file is on the host only, not in `infra/production`.
+- `deploy.py --rollback` cannot restore 0.5.1 by itself: that executable refuses a database with migration 0012. Delete its row from `_sqlx_migrations` first; the columns it added are harmless to 0.5.1.
 - Order: server first, then the packages. An older server accepts the new batches and drops their descriptions; an older client works with the new server unchanged.
 - The Rust and browser packages describe where a record came from again, now for the application that uses them and in its own records only. This replaces the retired browser SDK 0.1 and the "automatic host/resource metadata" removed in 0.5.1. Space Station itself still reports nothing.
 - Migration 0012 and the new layout of the records table apply themselves at start. Stop the old binary first: it keeps writing the old staging format.
