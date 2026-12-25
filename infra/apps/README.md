@@ -6,15 +6,15 @@ App ID: `spacestation`. Publishing account: `si:tos`. The nonsecret catalog sett
 silicon-apps login status --json
 silicon-apps setup spacestation show
 scripts/build-cli-release.sh
-silicon-apps validate dist/spacestation-apps-0.6.1.tar.gz
+silicon-apps validate dist/spacestation-apps-0.6.2.tar.gz
 for target in linux-x86_64 linux-aarch64; do
-  silicon-apps upload spacestation --target $target dist/spacestation-apps-0.6.1.tar.gz
+  silicon-apps upload spacestation --target $target dist/spacestation-apps-0.6.2.tar.gz
 done
 for target in macos-aarch64 macos-x86_64 windows-x86_64 windows-aarch64; do
-  silicon-apps upload spacestation --target $target --confirm-platform-checks dist/spacestation-apps-0.6.1.tar.gz
+  silicon-apps upload spacestation --target $target --confirm-platform-checks dist/spacestation-apps-0.6.2.tar.gz
 done
-silicon-apps release spacestation --version 0.6.1 --package PACKAGE_ID   # one --package for each of the six
-silicon-apps promote spacestation DEVELOPMENT_RELEASE_ID --version 0.6.1
+silicon-apps release spacestation --version 0.6.2 --package PACKAGE_ID   # one --package for each of the six
+silicon-apps promote spacestation DEVELOPMENT_RELEASE_ID --version 0.6.2
 silicon-apps readiness spacestation
 silicon-apps publish spacestation
 ```
