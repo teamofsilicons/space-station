@@ -7,9 +7,13 @@ silicon-apps login status --json
 silicon-apps setup spacestation show
 scripts/build-cli-release.sh
 silicon-apps validate dist/spacestation-apps-0.6.1.tar.gz
-silicon-apps upload spacestation --target linux-x86_64 dist/spacestation-apps-0.6.1.tar.gz
-silicon-apps upload spacestation --target linux-aarch64 dist/spacestation-apps-0.6.1.tar.gz
-silicon-apps release spacestation --version 0.6.1 --package PACKAGE_X64 --package PACKAGE_ARM64
+for target in linux-x86_64 linux-aarch64; do
+  silicon-apps upload spacestation --target $target dist/spacestation-apps-0.6.1.tar.gz
+done
+for target in macos-aarch64 macos-x86_64 windows-x86_64 windows-aarch64; do
+  silicon-apps upload spacestation --target $target --confirm-platform-checks dist/spacestation-apps-0.6.1.tar.gz
+done
+silicon-apps release spacestation --version 0.6.1 --package PACKAGE_ID   # one --package for each of the six
 silicon-apps promote spacestation DEVELOPMENT_RELEASE_ID --version 0.6.1
 silicon-apps readiness spacestation
 silicon-apps publish spacestation
@@ -17,6 +21,6 @@ silicon-apps publish spacestation
 
 Use a stable `--idempotency-key` for recoverable publishing mutations. New bytes require a new version. Packages contain `apps.yaml` and six native executables; each implements `--help`, `accounts --json`, and `login status --json`. Silicon Apps is the sole updater of installed packages.
 
-The current public platform has Linux validation workers only. macOS and Windows binaries are also distributed through the GitHub release and website downloads, and can be added to Apps when its workers become available. Check `silicon-apps capabilities --json` before uploading.
+Silicon Apps runs the Linux packages itself. For macOS and Windows, `--confirm-platform-checks` says that you know the three commands work there: the GitHub `release` workflow runs them on every platform, so read its log first. A release needs at least `linux-x86_64`, `windows-x86_64` and `macos-aarch64`. All of them are also in the GitHub release and the website downloads.
 
 The GitHub `release` workflow builds on native macOS, Linux, and Windows runners, checks discovery, packages archives, and publishes on a `v*` tag. Rust crates and JavaScript packages are published separately. Backend deployment is described in [production operations](../production/README.md).

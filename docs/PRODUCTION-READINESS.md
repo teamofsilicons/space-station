@@ -14,7 +14,7 @@ Two security fixes on top of 0.6.0: the server refuses every internal address a 
 - `spacestation windows run` and `windows tool` need Node 26 and refuse an older one with `node_too_old`. The installer brings a private Node 26.15.1.
 - `v0.6.1` is the latest GitHub release, which is what the installer downloads, and the website carries the same signed files. Tested from the release files on macOS: a new install, an update from 0.5.1 with records still waiting to be sent, and windows with no system Node.
 - A release is not marked latest as it is created. Install it by hand first, then run `gh release edit vX.Y.Z --latest`.
-- The Silicon Apps package is still 0.5.1.
+- Silicon Apps serves 0.6.1 since 2026-12-26, the same signed package, for Linux, macOS and Windows on Intel and ARM. Installed from the store on macOS and checked.
 
 ## 0.6.0 — server, website and packages, live from 2026-12-25
 
