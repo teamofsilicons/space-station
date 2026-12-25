@@ -564,7 +564,7 @@
         "ImageId": {
           "Ref": "AmiId"
         },
-        "InstanceType": "t4g.large",
+        "InstanceType": "t4g.small",
         "SubnetId": {
           "Ref": "SubnetId"
         },
@@ -624,7 +624,7 @@
         "ImageId": {
           "Ref": "AmiId"
         },
-        "InstanceType": "t4g.large",
+        "InstanceType": "t4g.small",
         "SubnetId": {
           "Ref": "SubnetId"
         },
