@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-26
 
-What developers and the release workflow run by hand. Nothing here runs on a server. Python 3.11 or newer.
+What developers run by hand and GitHub's workflows run for them. Nothing here runs on a server. Python 3.11 or newer.
 
 | Script | What it does |
 |---|---|
@@ -22,7 +22,8 @@ answer. It needs `SILICON_ACCOUNTS_APP_SECRET` in `.env`; see [development](../d
 
 `load.py` needs no Docker. It starts PostgreSQL, Redis and ClickHouse itself on ports 5439, 6390 and 8139 and the backend
 on 8189, so it can run beside the development stack. `run` uses the generator in `crates/backend/examples/load.rs` and
-prints throughput, delays and what each server used. `check.py` uses the same stack.
+prints throughput, delays and what each server used. `check.py` uses the same stack;
+[the test workflow](../.github/workflows/test.yml) runs it on Linux for every pull request.
 
 A release is built by [the GitHub workflow](../.github/workflows/release.yml) when a `v*` tag is pushed: it builds on six
 systems, runs `package-cli-release.py`, signs the checksums and creates the GitHub release. The remaining steps are in
@@ -42,7 +43,7 @@ python3 scripts/load.py down --wipe
 | Name | Used by |
 |---|---|
 | `CARGO_TARGET_DIR` | All that build: where the build output goes |
-| `PGBIN`, `REDIS_SERVER` | `load.py`: the PostgreSQL 16 programs and `redis-server`, when they are not where Homebrew puts them |
+| `PGBIN`, `REDIS_SERVER` | `load.py`: the PostgreSQL 16 programs and `redis-server`, when they are not where Homebrew puts them. On Ubuntu `PGBIN` is `/usr/lib/postgresql/16/bin` |
 | `SPACE_STATION_DOWNLOAD_URL`, `SPACE_STATION_SKIP_NODE`, `SPACE_STATION_SKIP_DAEMON` | `install.sh`: another download address, and `1` to leave out Node or the background daemon |
 | Names in `.env.example` | `dev.py`; the environment wins over `.env`, and `.env` over the example |
 

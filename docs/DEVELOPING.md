@@ -22,3 +22,15 @@ SPACE_STATION_URL=http://localhost:8080 cargo run -p space-station-cli -- login
 For a Silicon, request an app SLT with `silicon-accounts login --app spacestation -q` and pipe it to `spacestation login --slt-stdin`. Browser sign-in is for Carbons. Session refresh belongs to the backend; do not put upstream account credentials in the browser or CLI.
 
 Exercise table creation, recording, query, window rendering, notification delivery, reload, and logout against the running app. Run `cargo test --workspace`, `npm --prefix packages/space-station-web test`, and `npm --prefix packages/space-station test`, which checks the sandbox Space Window code runs in.
+
+## Tests on GitHub
+
+[`test.yml`](../.github/workflows/test.yml) runs on every pull request and every push to `main`. Its jobs run side by side and hold no secrets:
+
+| Job | What it runs |
+|---|---|
+| `rust` | `cargo fmt --check` and `cargo test --workspace` on Linux |
+| `clients` | The tests of the shared crate, the library and the CLI on macOS and Windows, with Rust 1.89, the oldest they support |
+| `server` | `scripts/check.py`: the server against PostgreSQL 16, Redis 7 and ClickHouse 26.8, on ARM Linux as in production |
+| `website` | `npm run check` and `npm run build` in `apps/web` |
+| `packages` | `npm test` in both folders of `packages/` |
