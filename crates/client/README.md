@@ -157,7 +157,7 @@ that key's table, under that key, for a table whose key was rotated.
 {
   "seq": 41,
   "source": "rust",
-  "sdk": {"name": "space-station", "version": "0.6.1"},
+  "sdk": {"name": "space-station", "version": "0.6.2"},
   "app": {"name": "checkout", "version": "1.4.0", "env": "production", "commit": "9f2c…", "region": "eu-west-1", "instance": "checkout-7d9f-x2x"},
   "os": {"name": "Ubuntu", "version": "24.04", "kernel": "6.8.0-41-generic", "arch": "x86_64"},
   "host": {"name": "checkout-7d9f-x2x", "id": "…uuid…", "cpu": "AMD EPYC 9R14", "cores": 2, "threads": 4,
