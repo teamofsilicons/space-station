@@ -1,5 +1,7 @@
 # space-station
 
+Last updated: 2026-12-26
+
 The [Space Station](https://github.com/teamofsilicons/space-station) interface, in Rust. Two
 halves, one dependency: **recording** sends events to a table, **managing** is everything else —
 account tables, space windows, notifications, webhooks, keys and queries.
@@ -216,3 +218,31 @@ loop {
 | SiliconJSON | 64 KB per processor result or tool answer |
 
 Sizes are UTF-8 byte lengths of the JSON text as sent.
+
+## How the code works
+
+| File in `src/` | What it does |
+|---|---|
+| `record.rs` | `SpaceClient`: cleans a value, adds the metadata, writes it to disk, rings the daemon |
+| `context.rs` | What a record says about the system, machine, process and load |
+| `spool.rs` | The files on disk: what waits, what was acknowledged, what was refused |
+| `daemon.rs` | Sends what waits over one WebSocket; the socket other programs ring |
+| `api.rs`, `auth.rs`, `types.rs` | `Space`, signing in, and the answers |
+| `windows.rs` | Runs a window in Node, with the runtime built into this crate |
+| `monitor.rs`, `local.rs` | Reading a machine; private files and locks on each system |
+
+```sh
+cargo test -p space-station
+```
+
+The default server address is `DEFAULT_URL` in `src/lib.rs`, and `default_url()` and `default_home()` are the only
+places that read `SPACE_STATION_URL`, `SILICON_HOME` and `SPACE_STATION_HOME`. In the home: `spool/` (waiting records),
+`rejected.jsonl` (refused ones), `host-id`, and `spool.sock`.
+
+Things that surprise people:
+
+- The daemon is usually not a separate program. It runs inside whichever program recorded first.
+- All programs that share a home share one daemon, so the server address of the program that became the daemon is used
+  for everyone's records.
+- `runtime/mission-control.js` is a copy. Change `packages/space-station/mission-control.js`, then run
+  `scripts/sync-runtime.sh`.

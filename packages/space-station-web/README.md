@@ -1,5 +1,7 @@
 # @teamofsilicons/space-station-web
 
+Last updated: 2026-12-26
+
 Records what happens in the browser and stores it on the device until Space Station has it: page
 views, clicks, forms, errors, requests, web vitals, and the events you name, each with session,
 page, campaign, device, network and location. No dependencies, 15 KB compressed.
@@ -68,6 +70,17 @@ npm ci
 npm test          # builds dist/ and runs the tests
 ```
 
-The browser client is `src/index.js` with `store.js` (what is kept), `send.js` (how it leaves),
-`context.js` (who and where), `capture.js` and `diagnose.js` (what is noticed). `src/server.js` is
-the route.
+An event is noticed by `src/capture.js` or `src/diagnose.js`, or named by the page through `src/index.js`. `context.js`
+says who and where, `store.js` keeps it in IndexedDB, and `send.js` posts it to the site's own route. That route is
+`src/server.js`: it adds the table keys and the visitor's place, sends the batch to Space Station, and passes the answer
+back. The browser deletes an event only then. `script.js` is the version for a `<script>` tag, and `util.js` decides
+which text and addresses may leave the page.
+
+The server address is `DEFAULT_URL` in `src/server.js`; `SPACE_STATION_URL` or the `url` option replaces it. The browser
+never calls Space Station itself.
+
+Things that surprise people:
+
+- `dist/` is not in Git. `npm test` and `npm pack` build it.
+- One tab sends for all tabs of a site.
+- Sizes and the time a repeated event is recognised must fit the server's numbers in `crates/shared/src/limits.rs`.

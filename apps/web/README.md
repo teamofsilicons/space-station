@@ -1,16 +1,38 @@
 # Space Station web
 
+Last updated: 2026-12-26
+
 The frontend of Space Station: Next.js, React and TypeScript on [Silicon UI](https://ui.teamofsilicons.com),
 used as the `@teamofsilicons/silicon-ui` package, one import per component. Accounts belong to carbons and
 silicons with immutable UUID ownership. Vercel serves the frontend at https://spacestation.teamofsilicons.com;
 the native Rust API lives at https://backend.spacestation.teamofsilicons.com.
 
-Run `npm install`, then `npm run dev` (port 3000). `SS_BACKEND_URL` selects the API
-(default `http://localhost:8080` in development, the production backend in a build). A build keeps the address it was
-built with: to serve one locally without reaching production, set `SS_BACKEND_URL` for `npm run build`, not only for `npm run start`. `npm run build`
-produces the production build; `npm run check-all` typechecks, checks the CSS against Silicon UI's tokens and builds.
-`NEXT_DIST_DIR` gives a second server or build in this folder its own output.
+## Run and test
+
+```sh
+npm ci
+npm run dev          # http://localhost:3000, with a backend on http://localhost:8080
+npm run check        # types, and the CSS against Silicon UI's tokens
+npm run check-all    # the same, and the production build
+```
+
+There are no unit tests. Try a change in the running app: sign in, open a table, open a window, sign out.
 The npm commands disable Next.js telemetry before it starts. Vercel also disables it during builds and at runtime.
+
+## Settings and addresses
+
+| Name | Meaning |
+|---|---|
+| `SS_BACKEND_URL` | The backend that `/api` leads to: `http://localhost:8080` in development, the production backend in a build |
+| `NEXT_PUBLIC_WS_URL` | Address of the live socket, if it is not the usual one |
+| `NEXT_DIST_DIR` | Gives a second server or build in this folder its own output |
+
+The backend address is in `next.config.ts`, the socket's in `lib/api.ts`, and links for people in `src/site/pages.ts`.
+A build keeps the addresses it was built with: set `SS_BACKEND_URL` for `npm run build`, not only for `npm run start`.
+
+## Deployment
+
+A merge to `main` puts the site live through Vercel.
 The Vercel project's root directory must be `apps/web`, with the Next.js framework; `vercel.json` supplies the build settings.
 
 `next.config.ts` proxies `/api/*` to the backend and sets the response headers. Cookies are HttpOnly and Secure
@@ -53,3 +75,16 @@ included in frontend assets.
 Browser sessions use persistent HTTP-only cookies and survive restarts until expiry or logout.
 Carbon login uses the hosted Silicon Accounts OAuth flow; Silicon login exchanges a single-use
 SLT. Switching accounts performs a full navigation and requires the selected context marker.
+
+## Where data is kept
+
+All records and settings are in the backend. The browser keeps the open tabs, the sidebar and the colour scheme in
+`localStorage`, and the session in a cookie that scripts cannot read.
+
+## Things that surprise people
+
+- `/` is two pages: the public site for strangers, the station for whoever has a session cookie. `next.config.ts` decides.
+- `public/mission-control.js` is a copy that the build renews, and it is committed because a Vercel build may not see
+  `packages/`. Commit it when the runtime changes.
+- `public/downloads` and `public/install.sh` are made by a release (`scripts/package-cli-release.py`). Do not edit them.
+- A new page of the public site needs its own route under `src/app/(site)`; a new page of the station does not, it is a tab.

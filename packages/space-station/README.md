@@ -1,5 +1,7 @@
 # @teamofsilicons/space-station
 
+Last updated: 2026-12-26
+
 The Space Station space-window runtime (`mission_control`) and `space-station-dev`, the dev
 server that runs a window on your machine exactly as production runs it.
 
@@ -244,3 +246,28 @@ imports and no `fetch`/`WebSocket`, so it cannot signal or slow down another pro
 talks to the host over stdio only; its `console` goes to stderr. The child runs below normal
 priority, is stopped when it blocks for more than 10 seconds (`run` and `tool` then exit 1), and
 ends with its host. It can still use one processor core and memory while it runs.
+
+## How the code works
+
+`mission-control.js` is all of it: one file that runs in three places. Its first comment names the roles.
+
+- **host**: `SpaceStation.host` in a page, or `run` and `tool` under Node. It has the credentials and is the only part
+  that talks to Space Station.
+- **processor**: runs the window's own code without credentials, in a sandboxed iframe or a restricted Node process.
+- **renderer**: the small `mission_control` object inside the renderer's iframe.
+
+`bin/space-station-dev.js` starts the same file as the dev server.
+
+```sh
+npm ci
+npm test             # what window code can and cannot reach, in Node
+```
+
+The server address has no default here: it comes from `SPACE_STATION_URL`, `--url`, or the page that embeds the host.
+Nothing is stored on disk.
+
+Things that surprise people:
+
+- Three places use a copy of this file: `crates/client/runtime` (run `scripts/sync-runtime.sh`), `apps/web/public` (the
+  web build copies it) and npm. Change it here and renew the copies in the same commit.
+- It must stay one file without imports at the top, because browsers and Node load the same bytes.
