@@ -113,8 +113,8 @@ broken query shows its error.
 
 Create a webhook under **Settings** or with `spacestation webhooks create <url>`; its secret
 (`whsec-…`) is shown once. The URL must be `https://`, carry no user:password, and resolve to a
-public address — loopback, RFC 1918, link-local, ULA and cloud-metadata addresses are refused on
-write and again on every delivery (`invalid_url`). A development backend started with
+public address — loopback, private, link-local, cloud-metadata and reserved addresses are refused
+on write and again on every delivery (`invalid_url`), also when an IPv6 address carries them. A development backend started with
 `SS_ALLOW_PRIVATE_WEBHOOKS=1` relaxes the address rule and accepts `http://` **only** to such a
 loopback or private host, so a local receiver on `http://127.0.0.1:9000/hook` works in
 development while a public `http://` URL is refused everywhere. Each delivery is:

@@ -469,7 +469,8 @@ Engine (runs under the engine lease):
   `X-Space-Station-Signature: v1=<hex hmac_sha256(secret, "{seconds}.{raw body}")>`. Attempts at
   0 s, 10 s, 60 s with the same event id; any 2xx within 10 s is success; the final failure is a
   `dev_errors` row. Webhook URLs are validated on write and on send (`invalid_url`): **https
-  only**, no userinfo, the resolved IP refused if loopback / RFC1918 / link-local / ULA / metadata.
+  only**, no userinfo, the resolved IP refused if loopback / RFC1918 / link-local / ULA / metadata /
+  reserved, including an IPv4 address carried in IPv6 (mapped, translated, NAT64, 6to4).
   `SS_ALLOW_PRIVATE_WEBHOOKS` relaxes the address rule and permits `http://` **only to a
   loopback or private host** — a public `http://` URL stays refused, so a dev flag cannot leak a
   signed body in clear across the internet. `redirect::Policy::none()`, 10 s timeout, 1 MiB
