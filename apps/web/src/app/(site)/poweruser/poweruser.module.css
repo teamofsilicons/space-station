@@ -1,0 +1,117 @@
+/* Night: the same Earth with its lights on, words on the left, and the shift laid across the horizon. */
+.hero {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  gap: clamp(var(--space-page), 4.5vw, var(--space-stage));
+  padding: clamp(var(--space-page), 6vw, var(--space-screen)) max(var(--gutter), 50% - var(--page-max) / 2) clamp(var(--space-stage), 9vw, calc(var(--space-screen) * 2));
+  background: var(--sky-night);
+  color: var(--foreground);
+  overflow: clip;
+}
+.hero::before {
+  position: absolute;
+  z-index: -1;
+  right: 50%;
+  bottom: 0;
+  width: max(1600px, 100%);
+  aspect-ratio: 400 / 190;
+  background: url("/site/earth-night.svg") center / 100% 100% no-repeat;
+  translate: 50% 0;
+  content: "";
+}
+.copy { display: grid; justify-items: start; gap: var(--space-block); }
+.tag { --tone-blue: var(--city); --chip-tint: var(--surface); --chip-ink: var(--text-soft); }
+.copy h1 { max-width: 13em; font: var(--display); font-size: var(--hero-size); line-height: 1.04; letter-spacing: -.038em; text-wrap: balance; }
+.copy > p { max-width: 36em; color: var(--text-soft); font: var(--body); font-size: var(--lede-size); line-height: var(--leading-read); letter-spacing: var(--body-tracking); text-wrap: pretty; }
+.actions { --primary: var(--accent); display: flex; flex-wrap: wrap; gap: var(--space-group); }
+
+.shift { --names: 6.5rem; font: var(--small); }
+.tally b { color: var(--foreground); }
+.tally [data-failed] { color: var(--danger); }
+.hours { display: flex; justify-content: space-between; margin-left: var(--names); padding: var(--space-inset) var(--space-block) var(--space-related) 0; color: var(--text-muted); font: var(--hint); font-variant-numeric: tabular-nums; }
+.row { display: grid; grid-template-columns: var(--names) minmax(0, 1fr); align-items: center; padding: var(--space-related) var(--space-block) var(--space-related) 0; }
+.row > span { padding-left: var(--space-block); font: var(--label); }
+.row > div { position: relative; height: 2.25rem; background: linear-gradient(90deg, var(--border-subtle) 1px, transparent 0) 0 0 / calc(100% / 9) 100%; }
+.row i { position: absolute; inset-block: 0; display: flex; align-items: center; min-width: .375rem; padding-inline: var(--space-related); border-radius: var(--radius-detail); background: var(--accent); color: var(--color-white); font: var(--caption); overflow: hidden; white-space: nowrap; }
+.row i:empty { padding: 0; }
+.row:nth-of-type(4) i { background: var(--earth-4); }
+.row:nth-of-type(5) i { background: var(--border-strong); }
+.row i[data-failed] { background: var(--danger); }
+.alarm { margin-top: var(--space-related); padding: var(--space-inset) var(--space-block); border-top: 1px solid var(--border-subtle); }
+.alarm time { margin-right: var(--space-related); color: var(--danger); font: var(--label); font-variant-numeric: tabular-nums; }
+.alarm span { color: var(--text-muted); }
+
+.section { max-width: calc(var(--page-max) + 2 * var(--gutter)); margin-inline: auto; padding: calc(var(--space-screen) + var(--space-page)) var(--gutter); }
+.duo { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); align-items: center; gap: var(--space-stage); }
+.told { display: grid; align-content: start; justify-items: start; gap: var(--space-inset); }
+.told > p { color: var(--text-secondary); font: var(--body); line-height: var(--leading-read); text-wrap: pretty; }
+
+/* The same facts on paper and on glass, meeting in the middle of the screen. */
+.readers { border-block: 1px solid var(--border-subtle); background: var(--canvas); }
+.readersHead { padding: calc(var(--space-screen) + var(--space-page)) var(--gutter) var(--space-stage); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; }
+.pair h3 { margin-bottom: var(--space-block); color: var(--text-muted); font: var(--label); }
+.eyes { padding: var(--space-stage) var(--space-stage) var(--space-stage) max(var(--gutter), 50vw - var(--page-max) / 2); background: var(--earth-1); }
+.eyes h3 { color: var(--earth-5); }
+.text { padding: var(--space-stage) max(var(--gutter), 50vw - var(--page-max) / 2) var(--space-stage) var(--space-stage); background: var(--background); color: var(--foreground); }
+.text pre { overflow-x: auto; --focus-outline-offset: -2px; }
+.glance { display: grid; grid-template-columns: repeat(3, 1fr); padding: var(--space-block); }
+.glance p { color: var(--text-secondary); font: var(--small); }
+.glance b { display: block; color: var(--foreground); font: var(--display); font-size: var(--text-3xl); letter-spacing: var(--display-tracking); }
+.glance [data-failed] b { color: var(--danger); }
+.share { display: grid; grid-template-columns: 9fr 1fr; gap: var(--space-hair); height: .75rem; margin-inline: var(--space-block); }
+.share i { border-radius: var(--radius-detail); background: var(--accent); }
+.share i + i { background: var(--danger); }
+.last { display: grid; grid-template-columns: 1fr auto auto; gap: var(--space-block); margin: var(--space-block); padding: var(--space-group) var(--space-inset); border-radius: var(--radius-control); background: var(--surface-muted); font: var(--label); }
+.last span:last-child { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.tools { max-width: 48rem; margin-inline: auto; padding: var(--space-page) var(--gutter) var(--space-stage); color: var(--text-secondary); font: var(--body); line-height: var(--leading-read); text-align: center; text-wrap: balance; }
+.tools code { font-size: .9em; }
+
+.watch { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); align-items: start; gap: var(--space-stage); }
+.recipes { border-top: 1px solid var(--border-strong); min-height: 32rem; }
+.recipes details { border-bottom: 1px solid var(--border-strong); }
+.recipes summary { display: flex; align-items: center; justify-content: space-between; gap: var(--space-inset); padding-block: var(--space-block); font: var(--h2); letter-spacing: var(--h2-tracking); cursor: pointer; list-style: none; }
+.recipes summary::-webkit-details-marker { display: none; }
+.recipes summary svg { color: var(--text-muted); transition: rotate var(--duration-considered) var(--ease-standard); }
+.recipes [open] summary svg { rotate: 180deg; }
+.recipes summary:hover { color: var(--accent-ink); }
+.recipes details > p { margin-bottom: var(--space-inset); color: var(--text-secondary); line-height: var(--leading-read); text-wrap: pretty; }
+.recipes dl { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); margin-bottom: var(--space-block); border: 1px solid var(--border); border-radius: var(--radius-container); background: var(--surface); overflow: hidden; }
+.recipes dt, .recipes dd { padding: var(--space-group) var(--space-inset); }
+.recipes dt { color: var(--text-muted); font: var(--small); }
+.recipes dd { overflow-x: auto; --focus-outline-offset: -2px; }
+.recipes dd code { font-size: .8125em; white-space: pre; }
+.recipes dl > :nth-child(n + 3) { border-top: 1px solid var(--border-subtle); }
+
+.desk { border-top: 1px solid var(--border-subtle); background: var(--canvas); }
+.deskInner { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: var(--space-stage); max-width: calc(var(--page-max) + 2 * var(--gutter)); margin-inline: auto; padding: var(--space-screen) var(--gutter); }
+.keys { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-inset); }
+.keys div { display: grid; align-content: space-between; gap: var(--space-block); min-height: 8.5rem; padding: var(--space-inset); border: 1px solid var(--border); border-bottom-width: 4px; border-radius: var(--radius-overlay); background: var(--surface); }
+.keys kbd { font: var(--h1); letter-spacing: 0; }
+.keys dd { color: var(--text-secondary); font: var(--small); }
+
+@media (width < 60rem) {
+  .duo, .watch, .deskInner { grid-template-columns: minmax(0, 1fr); gap: calc(var(--space-page) + var(--space-inset)); }
+  .duo > :last-child { order: -1; }
+  .pair { grid-template-columns: minmax(0, 1fr); }
+  .eyes, .text { padding: calc(var(--space-page) + var(--space-inset)) var(--gutter); }
+}
+@media (width < 40rem) {
+  .hero { padding-bottom: calc(var(--space-screen) * 1.5); }
+  .hero::before { width: 1100px; }
+  .section { padding-block: var(--space-screen); }
+  .readersHead { padding-top: var(--space-screen); }
+  .shift { --names: 4.25rem; }
+  .hours { padding-right: var(--space-inset); }
+  .hours span:nth-child(even) { display: none; }
+  .row { padding-right: var(--space-inset); }
+  .row > span { padding-left: var(--space-inset); }
+  .row i { padding-inline: 0; color: transparent; }
+  .alarm { padding-inline: var(--space-inset); }
+  .recipes dl { grid-template-columns: minmax(0, 1fr); }
+  .recipes dt { padding-bottom: 0; }
+  .recipes dd { border-top: 0; }
+  .recipes dl > dd:nth-child(n + 3) { border-top: 0; }
+}
+@media (prefers-reduced-motion: reduce) { .recipes summary svg { transition: none; } }

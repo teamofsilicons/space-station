@@ -4,7 +4,8 @@
 //! Two halves, one dependency:
 //!
 //! * **recording** — [`SpaceClient`] takes a table key and a JSON value per event ([`record`]),
-//!   and a background [`daemon`] spools every line to disk and ships it over one WebSocket.
+//!   writes it to a spool on disk with a description of the system it runs on, and a background
+//!   [`daemon`] ships the spool over one WebSocket.
 //! * **managing** — [`Auth`] proves who you are (a session, an access token, an API key) and
 //!   [`Space`] is every HTTP call, typed, synchronous, one request per method.
 //!
@@ -14,9 +15,9 @@
 //! backend holds and refreshes the session. Only confirmed expiry or revocation requires signing
 //! in again. The recording half keeps a spool on purpose, in the home it is given, and its
 //! `flush` waits for the server's acks when this process is the one running the daemon, so a
-//! one-shot program delivers before it exits. Neither half reads the environment or the home
-//! directory on its own; [`default_url`] and [`default_home`] are here for a program that wants
-//! those conventions.
+//! one-shot program delivers before it exits. What it says about the system it can be told to
+//! keep to itself ([`Builder::enrich`]). [`default_url`] and [`default_home`] are the environment's
+//! answers for a program that wants those conventions.
 //!
 //! ```no_run
 //! use space_station::{Auth, Space, SpaceClient};
@@ -37,9 +38,11 @@
 
 mod api;
 mod auth;
+mod context;
 pub mod daemon;
 #[doc(hidden)]
 pub mod local;
+mod monitor;
 mod record;
 mod spool;
 mod types;
@@ -49,6 +52,7 @@ pub use space_station_shared as shared;
 
 pub use api::Space;
 pub use auth::{Auth, exchange, login};
+pub use monitor::Monitor;
 pub use record::{Builder, SpaceClient};
 pub use types::{
     AccessToken, ApiKey, Bounds, DaemonStatus, Def, DevError, Event, Identity, Key, Kind, Notification, Overview,
@@ -59,6 +63,7 @@ pub use windows::WindowOutput;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use shared::limits::{QUEUE_CAPACITY, RECORD_MAX};
 use shared::wire::Code;
@@ -95,6 +100,10 @@ pub enum Error {
         bytes: usize,
     },
     QueueFull,
+    /// A client was dropped with records in memory that the disk had refused to the end.
+    Lost {
+        records: usize,
+    },
     Rejected {
         record_id: Uuid,
         code: Code,
@@ -121,7 +130,8 @@ impl std::fmt::Display for Error {
             Error::SizeExceeded { bytes } => {
                 write!(f, "record is {bytes} bytes, the limit is {RECORD_MAX}")
             }
-            Error::QueueFull => write!(f, "{QUEUE_CAPACITY} records already wait for the daemon, record dropped"),
+            Error::QueueFull => write!(f, "{QUEUE_CAPACITY} records already wait for the disk, record dropped"),
+            Error::Lost { records } => write!(f, "{records} records lost, the disk never took them"),
             Error::Rejected { record_id, code, reason } => {
                 write!(f, "record {record_id} rejected as {code:?}: {reason}")
             }
@@ -143,6 +153,10 @@ impl From<io::Error> for Error {
 }
 
 pub(crate) type Hook = Arc<dyn Fn(Error) + Send + Sync>;
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64)
+}
 
 /// Lock a mutex, recovering the data if a panicking thread poisoned it.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

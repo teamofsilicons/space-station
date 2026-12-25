@@ -14,6 +14,8 @@ use uuid::Uuid;
 const KEY: &str = "lease:engine";
 const TTL_MS: u64 = 5_000;
 const RENEW_EVERY: Duration = Duration::from_secs(2);
+/// An answer later than this counts as a loss: by the next one the key could be someone else's.
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 /// Touch or drop the key only while it still carries our id.
 const RENEW: &str =
     "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0";
@@ -37,8 +39,9 @@ impl Lease {
             let id = Uuid::new_v4().to_string();
             let mut was: Option<bool> = None;
             loop {
-                let holding =
-                    if *held_tx.borrow() { renew(&mut redis, &id).await } else { acquire(&mut redis, &id).await };
+                let held = *held_tx.borrow();
+                let ask = async { if held { renew(&mut redis, &id).await } else { acquire(&mut redis, &id).await } };
+                let holding = tokio::time::timeout(ANSWER_WITHIN, ask).await.unwrap_or(false);
                 match (was, holding) {
                     (Some(true), true) | (Some(false), false) => {}
                     (None, false) => tracing::info!("engine lease held by another instance; this one is passive"),

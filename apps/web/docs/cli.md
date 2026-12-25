@@ -40,9 +40,10 @@ print that page's link on stderr, so a terminal session can always hand off.
 **Output.** `ls` prints aligned columns, `--json` the same list as JSON; everything else prints
 JSON, pretty on a terminal and compact in a pipe, so `| jq` works. A secret goes to stdout alone —
 nothing else on the line — with its note on stderr, so `spacestation tables create orders >
-key.txt` captures the key and nothing more. A failure is `error: <code>: <message>` on stderr and
-exit code 1; `code` is the backend's own snake_case code, or `local`, `transport`, `io` for what
-never reached it.
+key.txt` captures the key and nothing more. A failure is `error: <code>: <message>` on stderr;
+`code` is the backend's own snake_case code, or `not_signed_in`, `local`, `transport`, `io` for what
+never reached it. Exit codes are for scripts: `0` done, `1` refused or failed, `2` wrong usage,
+`3` sign in first, `4` not reachable, try again.
 
 ## Sign in
 
@@ -78,6 +79,7 @@ auth [<slt>]                                    a short-lived token from the sil
 logout                                          forget the stored credential, and end the terminal session at the server
 whoami                                          who this credential is: id, uuid, kind and expiry
 record [<JSON>|-] --table-key <key>             send one JSON object; key also from SPACE_STATION_TABLE_KEY, no login needed
+monitor --table-key <key> [--every 10s]         record this machine's cpu, memory, disks, network and top processes until stopped
 
 tables ls                                       every table you may see, with its records and its watermark
        get <id>                                 one table
@@ -118,9 +120,10 @@ keys ls
 
 token show | rotate                             your access token, for space-station-dev and windows run
 
-query "<sql>"                                   {rows, watermarks}
+query "<sql>" | query -                         {rows, watermarks}; `-` reads the SQL from stdin
 errors                                          what went wrong server-side for this account
 daemon [run | status]                           the ingest daemon: foreground (the default), or is one running
+daemon retry [--table-key <key>]                queue the records the server refused again
 ```
 
 ## Retiring tables
@@ -175,30 +178,72 @@ The same binary carries the ingest daemon that `SpaceClient` talks to:
 
 ```
 spacestation daemon            one per machine, any number of table keys, in the foreground
-spacestation daemon status     whether one is listening, and how many records are unacked
+spacestation daemon status     whether one is listening, how many records are unacked, how many were refused
+spacestation daemon retry      queue the refused records again
 ```
 
 You do not have to run it: the first `SpaceClient` on a machine elects itself and runs one
 in-process. Run it explicitly when you would rather it outlive your app — under systemd, or in a
 container's entrypoint. Then it is this process, not the app, that hears the server's per-record
 rejections (`unauthorized` after a key rotation, `size_exceeded`, `invalid`): they are printed
-here and counted in `daemon status`, and the app's `on_error` never sees them. `daemon status`
-also prints the socket path: `<home>/daemon.sock`, or — when the configured home is so deep
-that this would exceed the 104/108-byte cap on unix socket paths — a short
+here and the app's `on_error` never sees them.
+
+Records are on disk before `record` answers, and stay there until the server has them. When the
+server cannot be reached in time, `record` ends with exit code 4 and says so: the record is saved, so
+do not send it again. What the server refuses is kept in `<home>/rejected.jsonl` with the reason.
+After a key rotation, send those under the new key:
+
+```sh
+spacestation daemon retry --table-key "$NEW_TABLE_KEY"
+```
+
+`daemon status` also prints the socket path: `<home>/spool.sock`, or — when the configured home is
+so deep that this would exceed the 104/108-byte cap on unix socket paths — a short
 `space-station-<hash>.sock` in the system temp directory instead. See
 [Getting started](/docs/getting-started).
+
+## Watching a server
+
+```sh
+spacestation tables create servers > servers.key
+spacestation monitor --table-key "$(cat servers.key)" --every 10s
+```
+
+It needs no login on the server, only the key. Each record holds `cpu` (total and per core),
+`memory`, `swap`, `load`, `disks` with their traffic, `network` rates, the busiest `processes` by
+name, `temperatures` where the machine tells them, and `uptime_s`; its `metadata.host` says which
+machine it is.
+
+```sql
+SELECT metadata.host.name::String AS host, max(record.cpu.pct::Float64) AS cpu,
+       min(record.memory.total_mb::Float64 - record.memory.used_mb::Float64) AS free_mb
+FROM servers GROUP BY host
+```
+
+To keep it running after you log out, give it to systemd:
+
+```ini
+[Service]
+Environment=SPACE_STATION_TABLE_KEY=table-servers-…
+ExecStart=/usr/local/bin/spacestation monitor
+Restart=always
+[Install]
+WantedBy=multi-user.target
+```
 
 ## Environment
 
 | variable | default | meaning |
 |---|---|---|
 | `SPACE_STATION_URL` | `https://backend.spacestation.teamofsilicons.com` | the Space Station origin (`/api` is appended) |
-| `SILICON_HOME` | `~/.silicon/.space-station` | base directory for this app's `auth.json`, runtime, spool, daemon lock and socket |
+| `SILICON_HOME` | `~/.silicon/.space-station` | base directory for this app's `auth.json`, runtime, spool, its lock and socket |
 | `SPACE_STATION_HOME` | — | compatibility override used only when `SILICON_HOME` is unset |
 | `SPACE_STATION_PROFILE` | `default` | independent saved account context |
 | `SPACE_STATION_TOKEN` | — | the short-lived token for `auth`, instead of the argument |
 | `SPACE_STATION_API_KEY` | — | act as this `apikey-` key |
 | `SPACE_STATION_ACCESS_TOKEN` | — | act as this `spacewindow-` token |
+| `SPACE_STATION_TABLE_KEY` | — | the table key of `record` and `monitor` |
+| `SPACE_STATION_ENRICH` | — | `0` leaves the [description of the machine](/docs/rust#metadata) out of records |
 
 The CLI reads no `.env` file, never talks to Silicon Accounts itself, and defaults to the public host: point
 it at a local stack explicitly.

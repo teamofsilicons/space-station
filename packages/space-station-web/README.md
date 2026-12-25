@@ -1,16 +1,73 @@
 # @teamofsilicons/space-station-web
 
-This browser telemetry SDK is retired. Version 0.1.2 preserves the existing import and method
-names so applications can upgrade safely, but it collects and sends nothing.
+Records what happens in the browser and stores it on the device until Space Station has it: page
+views, clicks, forms, errors, requests, web vitals, and the events you name, each with session,
+page, campaign, device, network and location. No dependencies, 15 KB compressed.
 
-All options are ignored, including `enabled: true`, custom endpoints and custom fetch functions.
-The package installs no listeners, hooks or timers, reads no browser or device data, and stores
-no events. `setEnabled()` and `isEnabled()` always return `false`.
+```sh
+npm install @teamofsilicons/space-station-web
+```
 
-- `track()` and `analytics()` do nothing.
-- `flush()` resolves to `{ sent: 0, failed: 0, dropped: 0, queued: 0 }`.
-- `destroy()` resolves without side effects.
-- `toIngestBatch()` ignores its input and returns `{ batch_id: '', records: [] }`.
+One route on your server, which keeps the table keys out of the browser. In Next.js,
+`app/api/space-station/route.ts`:
 
-Remove the package and its calls from your application when convenient. Applications that still
-use an earlier version must upgrade to 0.1.2 or remove it to stop that version's collection.
+```ts
+import { collect } from '@teamofsilicons/space-station-web/server';
+
+export const POST = collect({
+  tables: { analytics: process.env.SS_ANALYTICS_KEY, events: process.env.SS_EVENTS_KEY },
+});
+```
+
+One call in a module that every page loads:
+
+```ts
+import { createSpaceStationWeb } from '@teamofsilicons/space-station-web';
+
+export const station = createSpaceStationWeb({ app: { name: 'shop', version: '4.12.0' } });
+
+station.track('order_paid', { id: 'A-1', amount: 12.5 });
+station.identify('u-17', { plan: 'pro' });
+```
+
+Every other server, all options, the list of events and fields, and example SQL are in the
+[documentation](https://spacestation.teamofsilicons.com/docs/web).
+
+## What it never captures
+
+- the value of inputs, textareas, selects and editable elements, or keys typed
+- what was copied or pasted
+- anything about password and payment fields
+- cookies, or the contents of localStorage, sessionStorage and IndexedDB
+- request and response bodies and headers, and WebSocket messages
+- query strings and fragments, except `utm_*`, ad click ids and the names in `allowQuery`
+- the text of anything inside `[data-ss-mask]`, and anything at all inside `[data-ss-ignore]`
+
+What looks like an email address, a card number or a token is masked in all captured text. There are
+no permission prompts and no canvas, audio or font fingerprinting. With Global Privacy Control or Do
+Not Track on, only your `track` calls are sent, without any id. `optOut()` is remembered and erases
+the store.
+
+## What it promises
+
+An event is written to IndexedDB before it is sent, or to localStorage when the page is closing, and
+deleted only when Space Station has answered for it. Outages, reloads, closed and crashed tabs delay
+events and do not lose or repeat them. What can still be lost is
+[listed in the documentation](https://spacestation.teamofsilicons.com/docs/web#reliability).
+
+## Coming from 0.1
+
+0.1.2 did nothing. In 0.2 the package records again once you create a client, so read the options
+first. New are the server route, the endpoint (`/api/space-station`) and the shape of the records
+(`{event, data}`). `analytics()` is gone; use `track()`. `toIngestBatch` moved to `/server`.
+
+## Development
+
+```sh
+npm ci
+npm test          # builds dist/ and runs the tests
+```
+
+The browser client is `src/index.js` with `store.js` (what is kept), `send.js` (how it leaves),
+`context.js` (who and where), `capture.js` and `diagnose.js` (what is noticed). `src/server.js` is
+the route.

@@ -38,7 +38,7 @@ export function titleOf(path: string): string {
   const r = route(path);
   if (!r) return "Not found";
   return {
-    home: "New tab",
+    home: "Home",
     tables: "Tables",
     table: r.id,
     windows: "Space Windows",

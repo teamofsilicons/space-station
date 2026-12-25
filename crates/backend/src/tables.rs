@@ -1,6 +1,6 @@
 //! Tables: an account's mirage tables as Postgres rows — id, hashed key, access list — with record
-//! counts and watermarks from ClickHouse on every read, the one-time key on create and rotate,
-//! the overview the Tables tab polls, and the delete that takes the records with it.
+//! counts and watermarks from ClickHouse, the one-time key on create and rotate, the overview the
+//! Tables tab polls, and the delete that takes the records with it.
 
 use std::collections::HashMap;
 
@@ -9,7 +9,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use chrono::{DateTime, Utc};
-use futures_util::future::try_join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use space_station_shared::secrets::{sha256_hex, table_key, valid_table_id};
@@ -17,14 +16,13 @@ use space_station_shared::secrets::{sha256_hex, table_key, valid_table_id};
 use crate::accounts::Identity;
 use crate::http::auth::Auth;
 use crate::http::{ApiError, AppState, Json, Path, Query};
-use crate::store::clickhouse::u64_of;
-use crate::store::now_ms;
-use crate::{access, dev_errors};
+use crate::{access, activity, dev_errors};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/tables", get(list).post(create))
         .route("/tables/overview", get(overview))
+        .route("/tables/activity", get(activity::activity))
         .route("/tables/{table}", put(update).delete(remove))
         .route("/tables/{table}/retire", post(retire))
         .route("/tables/{table}/unretire", post(unretire))
@@ -59,23 +57,15 @@ async fn list(
     let sql = format!("{SELECT} WHERE org = $1 AND {predicate} ORDER BY id");
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(org).fetch_all(&state.store.pg).await?;
     let visible = auth.visible_tables(&state).await?;
-    let counts = counts(&state, org).await?;
+    let totals = activity::totals(&state, org).await?;
     let rows = rows.into_iter().filter(|r| visible.as_ref().is_none_or(|v| v.contains(&r.id)));
-    Ok(Json(try_join_all(rows.map(|row| item(&state, org, row, &counts))).await?))
+    Ok(Json(rows.map(|row| item(row, &totals)).collect()))
 }
 
-async fn item(state: &AppState, org: &str, row: Row, counts: &HashMap<String, u64>) -> Result<Value, ApiError> {
-    let watermark = state.store.watermarks.get(org, &row.id).await?;
-    let records = counts.get(&row.id).copied().unwrap_or(0);
-    Ok(json!({"id": row.id, "records": records, "watermark": watermark, "access": row.access,
-              "created_by": row.created_by, "created_at": row.created_at, "retired_at": row.retired_at}))
-}
-
-/// Records per table in the account, counted under the row policy.
-async fn counts(state: &AppState, org: &str) -> Result<HashMap<String, u64>, ApiError> {
-    let sql = "SELECT table_id, count() AS n FROM space_station.records GROUP BY table_id FORMAT JSONEachRow";
-    let rows = state.store.ch.query_org(org, sql).await?;
-    Ok(rows.iter().filter_map(|r| Some((r["table_id"].as_str()?.to_owned(), u64_of(&r["n"])?))).collect())
+fn item(row: Row, totals: &activity::Totals) -> Value {
+    let (records, watermark) = totals.get(&row.id).copied().unwrap_or_default();
+    json!({"id": row.id, "records": records, "watermark": watermark, "access": row.access,
+           "created_by": row.created_by, "created_at": row.created_at, "retired_at": row.retired_at})
 }
 
 /// The table if it exists and `me` is on its access list: the one test every write shares.
@@ -144,8 +134,8 @@ async fn update(
     let update = sqlx::query("UPDATE tables SET access = $3 WHERE org = $1 AND id = $2");
     update.bind(&me.org).bind(&table).bind(&access).execute(&state.store.pg).await?;
     access::forget(&state, &me.org);
-    let counts = counts(&state, &me.org).await?;
-    Ok(Json(item(&state, &me.org, Row { access, ..row }, &counts).await?))
+    let totals = activity::totals(&state, &me.org).await?;
+    Ok(Json(item(Row { access, ..row }, &totals)))
 }
 
 async fn retire(State(state): State<AppState>, auth: Auth, Path(table): Path<String>) -> Result<StatusCode, ApiError> {
@@ -222,19 +212,8 @@ fn drop_records(state: AppState, org: String, table: String) {
     });
 }
 
-const WINDOWS: [(&str, i64); 8] = [
-    ("1m", 60_000),
-    ("5m", 300_000),
-    ("15m", 900_000),
-    ("1h", 3_600_000),
-    ("5h", 18_000_000),
-    ("1d", 86_400_000),
-    ("7d", 604_800_000),
-    ("30d", 2_592_000_000),
-];
-
 /// `{tables, records, top: [{id, records}], avg_lag_ms}` over the visible tables; `top` counts
-/// records registered inside `window` (default `5h`), the lag averages the last 100 registered.
+/// records registered inside `window` (default `5h`), the lag averages the last minute or two.
 async fn overview(
     State(state): State<AppState>,
     auth: Auth,
@@ -242,45 +221,25 @@ async fn overview(
 ) -> Result<Json<Value>, ApiError> {
     auth.allow("tables")?;
     let org = auth.org();
-    let window = q.get("window").map_or("5h", String::as_str);
-    let ms = WINDOWS.iter().find(|(w, _)| *w == window).map(|(_, ms)| *ms);
-    let ms = ms.ok_or_else(|| ApiError::bad_request("invalid_window", "window is one of 1m 5m 15m 1h 5h 1d 7d 30d"))?;
     let predicate = match q.get("retired").map(String::as_str) {
         Some("1" | "true" | "yes") => "retired_at IS NOT NULL",
         Some("all") => "TRUE",
         _ => "retired_at IS NULL",
     };
     let sql = format!("SELECT id FROM tables WHERE org = $1 AND {predicate} ORDER BY id");
-    let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(org).fetch_all(&state.store.pg).await?;
-    let ids: Vec<String> = match auth.visible_tables(&state).await? {
-        Some(visible) => ids.into_iter().filter(|id| visible.contains(id)).collect(),
-        None => ids,
-    };
-    let counts = counts(&state, org).await?;
-    let records: u64 = ids.iter().map(|id| counts.get(id).copied().unwrap_or(0)).sum();
-    let ch = &state.store.ch;
-    let since = now_ms() - ms;
-    let sql = format!(
-        "SELECT table_id, count() AS n FROM space_station.records WHERE registered_ts_ms > {since} \
-         GROUP BY table_id ORDER BY n DESC FORMAT JSONEachRow"
-    );
-    let recent = ch.query_org(org, &sql).await?;
-    let visible = |r: &&Value| r["table_id"].as_str().is_some_and(|t| ids.iter().any(|id| id == t));
-    let top: Vec<Value> = recent
-        .iter()
-        .filter(visible)
-        .take(5)
-        .map(|r| json!({"id": r["table_id"], "records": u64_of(&r["n"])}))
-        .collect();
-    let avg_lag_ms = if ids.is_empty() {
-        Value::Null
-    } else {
-        let list = ids.iter().map(|id| format!("'{id}'")).collect::<Vec<_>>().join(", ");
-        let sql = format!(
-            "SELECT avgOrNull(registered_ts_ms - event_ts_ms) AS lag FROM (SELECT event_ts_ms, registered_ts_ms \
-             FROM space_station.records WHERE table_id IN ({list}) ORDER BY registered_ts_ms DESC LIMIT 100) FORMAT JSONEachRow"
-        );
-        ch.query_org(org, &sql).await?.first().map_or(Value::Null, |r| r["lag"].clone())
-    };
+    let mut ids: Vec<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(org).fetch_all(&state.store.pg).await?;
+    if let Some(visible) = auth.visible_tables(&state).await? {
+        ids.retain(|id| visible.contains(id));
+    }
+    let (totals, recent) = tokio::try_join!(
+        activity::totals(&state, org),
+        activity::recent(&state, org, q.get("window").map_or("5h", String::as_str))
+    )?;
+    let records: u64 = ids.iter().filter_map(|id| totals.get(id)).map(|(records, _)| records).sum();
+    let mine: Vec<_> = recent.tables.iter().filter(|t| ids.contains(&t.id)).collect();
+    let top: Vec<Value> = mine.iter().take(5).map(|t| json!({"id": t.id, "records": t.records})).collect();
+    let lags: Vec<f64> = mine.iter().filter_map(|t| t.lag_ms).collect();
+    let avg_lag_ms = (!lags.is_empty()).then(|| lags.iter().sum::<f64>() / lags.len() as f64);
     Ok(Json(json!({"tables": ids.len(), "records": records, "top": top, "avg_lag_ms": avg_lag_ms})))
 }

@@ -1,31 +1,37 @@
 "use client";
-// Notifications: each definition with its triggers, pause/enable, subscribe, a test run and its
-// events; and the JSON editor that checks a definition before the backend does.
+// Notifications: each definition with what sets it off, on or paused, a test run and what it sent;
+// and the JSON editor (notification-editor.tsx).
 import { useState } from "react";
-import { Badge } from "@/components/silicon-ui/badge/badge";
-import { Button } from "@/components/silicon-ui/button/button";
-import { Switch } from "@/components/silicon-ui/switch/switch";
-import { Textarea } from "@/components/silicon-ui/textarea/textarea";
+import { Alert } from "@teamofsilicons/silicon-ui/alert";
+import { Badge } from "@teamofsilicons/silicon-ui/badge";
+import { Button } from "@teamofsilicons/silicon-ui/button";
+import { Switch } from "@teamofsilicons/silicon-ui/switch";
+import { Timeline } from "@teamofsilicons/silicon-ui/timeline";
 import { api, type Notification, type NotificationEvent, type TestResult } from "../lib/api";
-import { parseDefinition, testSummary } from "../lib/notification-def";
-import { ago, Empty, ErrorText, Loading, Modal, useAction, useResource, when } from "./ui";
-import { useLists, useWorkspace } from "./tabs";
+import { testSummary } from "../lib/notification-def";
+import { refresh, useApi, useTables } from "./data";
 import { Icon } from "./icons";
+import { useWorkspace } from "./tabs";
+import { useTitle } from "./tab";
+import { Ago, Empty, ErrorText, later, Loading, Page, plural, useAction, useNow } from "./ui";
+
+const Editor = later(() => import("./notification-editor").then((m) => m.NotificationEditor));
+const PAGE = 20;
 
 export function Notifications() {
   const ws = useWorkspace();
-  const { tables } = useLists();
-  const rows = useResource(() => api<Notification[]>("/notifications"), 15000);
+  const table = useTables().data?.[0]?.id || "orders";
+  const { data: rows, error } = useApi<Notification[]>("/notifications", 15_000);
   const [editing, setEditing] = useState<{ id?: string; text: string }>();
-  const editable = (n: Notification) => {
+  useTitle("Notifications");
+  const text = (definition: object) => JSON.stringify(definition, null, 2);
+  const edit = (n: Notification) => {
     const { access: _legacyAccess, ...definition } = n.def as Notification["def"] & { access?: string[] };
-    return JSON.stringify({ ...definition, enabled: n.enabled, recipients: n.recipients }, null, 2);
+    setEditing({ id: n.id, text: text({ ...definition, enabled: n.enabled, recipients: n.recipients }) });
   };
-  const template = () => {
-    const table = tables.data?.[0]?.id || "orders",
-      actor = ws.me.id;
-    return JSON.stringify(
-      {
+  const draft = () =>
+    setEditing({
+      text: text({
         name: `New ${table} record`,
         description: "Notify when a record arrives.",
         enabled: true,
@@ -33,212 +39,109 @@ export function Notifications() {
         sql: `SELECT toString(record_id) AS dedup_key, 'New record in ${table}' AS text, map('table', '${table}') AS metadata FROM ${table}`,
         delay: "2s",
         cooldown: "10m",
-        recipients: [`@${actor}`],
-      },
-      null,
-      2,
-    );
-  };
+        recipients: [`@${ws.me.id}`],
+      }),
+    });
+  const create = (
+    <Button size={rows?.length ? "sm" : "md"} onPointerEnter={Editor.ahead} onClick={draft}>
+      <Icon name="plus" /> New notification
+    </Button>
+  );
   return (
-    <div className="page-body">
-      <header className="page-head">
-        <div>
-          <h1>Notifications</h1>
-          <p className="muted">Watch incoming records or run on a schedule. Results go to subscribers and webhooks.</p>
-        </div>
-        <Button onClick={() => setEditing({ text: template() })}>
-          <Icon name="plus" /> New notification
-        </Button>
-      </header>
-      {!rows.data ? (
-        <Loading error={rows.error} />
-      ) : !rows.data.length ? (
-        <div className="hero-empty">
-          <Empty
-            icon="bell"
-            title="No notifications yet"
-            description="A notification runs SQL when a table receives a record, or on a cron schedule, and delivers each new row once per cooldown."
-            action={
-              <Button size="lg" onClick={() => setEditing({ text: template() })}>
-                <Icon name="plus" /> Create a notification
-              </Button>
-            }
-          />
-        </div>
+    <Page title="Notifications" about="A query that runs when records arrive, or on a schedule, and tells people and webhooks what it found." actions={!!rows?.length && create}>
+      {!rows ? (
+        <Loading error={error} lines={8} />
+      ) : !rows.length ? (
+        <Empty icon="bell" title="No notifications yet" description="Watch a table for something that matters. Each finding is sent once, then kept quiet for a while." action={create} />
       ) : (
         <div className="stack">
-          {rows.data.map((n) => (
-            <NotificationCard key={n.id} n={n} actor={ws.me.id} reload={rows.reload} edit={() => setEditing({ id: n.id, text: editable(n) })} />
+          {rows.map((n) => (
+            <Card key={n.id} n={n} actor={ws.me.id} edit={() => edit(n)} />
           ))}
         </div>
       )}
-      {editing && (
-        <NotificationEditor
-          initial={editing.text}
-          id={editing.id}
-          close={() => setEditing(undefined)}
-          saved={() => {
-            setEditing(undefined);
-            rows.reload();
-          }}
-        />
-      )}
-    </div>
+      {editing && <Editor initial={editing.text} id={editing.id} close={() => setEditing(undefined)} />}
+    </Page>
   );
 }
 
-function NotificationCard(p: { n: Notification; actor: string; reload: () => Promise<void>; edit: () => void }) {
+function Card(p: { n: Notification; actor: string; edit: () => void }) {
+  const { n } = p;
   const a = useAction();
-  const [events, setEvents] = useState<NotificationEvent[]>();
+  const [showing, setShowing] = useState(false);
   const [result, setResult] = useState("");
-  const path = "/notifications/" + p.n.id;
-  const subscribed = p.n.recipients.includes("@" + p.actor);
+  const path = "/notifications/" + n.id;
+  const subscribed = n.recipients.includes("@" + p.actor);
+  const change = (fn: () => Promise<unknown>) => () => a.run(async () => (await fn(), await refresh("/notifications")));
   return (
-    <section className={`panel notification${p.n.enabled ? "" : " paused"}`}>
-      <div className="n-head">
-        <span className="title-icon">
-          <Icon name="bell" />
-        </span>
-        <div className="grow">
-          <h2>{p.n.def.name}</h2>
-          {p.n.def.description && <p className="muted">{p.n.def.description}</p>}
+    <section className="panel notification" data-paused={!n.enabled || undefined}>
+      <div className="section-head">
+        <div>
+          <h2>{n.def.name}</h2>
+          {n.def.description && <p>{n.def.description}</p>}
         </div>
-        <Switch
-          checked={p.n.enabled}
-          label={p.n.enabled ? "On" : "Paused"}
-          title={p.n.enabled ? "Pause" : "Enable"}
-          disabled={a.busy}
-          onCheckedChange={() =>
-            a.run(async () => {
-              await api(path, "PUT", { def: { ...p.n.def, enabled: !p.n.enabled }, recipients: p.n.recipients });
-              await p.reload();
-            })
-          }
-        />
+        <Switch checked={n.enabled} label={n.enabled ? "On" : "Paused"} disabled={a.busy} onCheckedChange={change(() => api(path, "PUT", { def: { ...n.def, enabled: !n.enabled }, recipients: n.recipients }))} />
       </div>
-      <div className="n-facts">
-        {p.n.def.triggers.map((t, i) => (
-          <Badge key={i} size="sm" className="mono" icon={<Icon name={"schedule" in t ? "clock" : "table"} />}>
+      <p className="facts">
+        {n.def.triggers.map((t, i) => (
+          <Badge key={i} icon={<Icon name={"schedule" in t ? "clock" : "table"} />}>
             {"schedule" in t ? t.schedule : t.table + (t.where ? ` where ${t.where}` : "")}
           </Badge>
         ))}
-        <span className="muted">
-          delay {p.n.def.delay || "2s"} · cooldown {p.n.def.cooldown || "10m"}
+        <span>
+          waits {n.def.delay || "2s"}, repeats after {n.def.cooldown || "10m"}
         </span>
-        <span className="muted">
-          {p.n.recipients.length} recipient{p.n.recipients.length === 1 ? "" : "s"}
+        <span title={n.recipients.join(", ")}>{n.recipients.length ? `sent to ${plural(n.recipients.length, "recipient")}` : "sent to nobody"}</span>
+        <span>
+          by {n.created_by} <Ago at={n.created_at} />
         </span>
-        <span className="muted" title={when(p.n.created_at)}>
-          @{p.n.created_by} · {ago(p.n.created_at)}
-        </span>
-      </div>
-      <div className="n-actions">
-        <Button
-          variant="secondary"
-          size="sm"
-          className={subscribed ? "on" : undefined}
-          disabled={a.busy}
-          onClick={() =>
-            a.run(async () => {
-              await api(path + "/subscribe", subscribed ? "DELETE" : "POST");
-              await p.reload();
-            })
-          }
-        >
+      </p>
+      <div className="row">
+        <Button variant="secondary" size="sm" aria-pressed={subscribed} disabled={a.busy} onClick={change(() => api(path + "/subscribe", subscribed ? "DELETE" : "POST"))}>
           <Icon name={subscribed ? "check" : "bell"} /> {subscribed ? "Subscribed" : "Subscribe"}
         </Button>
-        <Button variant="secondary" size="sm" disabled={a.busy} onClick={() => a.run(async () => setResult(testSummary(await api<TestResult>(path + "/test", "POST"))))}>
-          <Icon name="play" /> Test
+        <Button variant="secondary" size="sm" aria-expanded={showing} onClick={() => setShowing(!showing)}>
+          {showing ? "Hide history" : "History"}
         </Button>
-        <Button
-          variant="secondary"
-          size="sm"
-          className={events ? "on" : undefined}
-          disabled={a.busy}
-          onClick={() => (events ? setEvents(undefined) : a.run(async () => setEvents(await api<NotificationEvent[]>(path + "/events"))))}
-        >
-          <Icon name="list" /> Events
+        <Button variant="ghost" size="sm" disabled={a.busy} onClick={() => a.run(async () => setResult(testSummary(await api<TestResult>(path + "/test", "POST"))))}>
+          Test
         </Button>
-        <Button variant="secondary" size="sm" disabled={a.busy} onClick={p.edit}>
-          <Icon name="pencil" /> Edit
+        <Button variant="ghost" size="sm" onPointerEnter={Editor.ahead} onClick={p.edit}>
+          Edit
         </Button>
       </div>
       <ErrorText message={a.error} />
       {result && (
-        <div className="n-result">
-          <div className="row">
-            <span className="kicker">Test run</span>
-            <span className="grow" />
-            <Button variant="ghost" size="sm" className="icon" aria-label="Close test result" onClick={() => setResult("")}>
-              <Icon name="x" />
-            </Button>
-          </div>
-          <pre>{result}</pre>
-        </div>
+        <Alert tone="info" title="Test run, nothing was sent" onDismiss={() => setResult("")} className="alert">
+          <code className="pre">{result}</code>
+        </Alert>
       )}
-      {events &&
-        (events.length ? (
-          <ol className="timeline">
-            {events.map((e) => (
-              <li key={e.id}>
-                <time title={when(e.created_at)}>{ago(e.created_at)}</time>
-                <span>{e.text}</span>
-                <code>{e.dedup_key}</code>
-              </li>
-            ))}
-          </ol>
-        ) : (
-          <p className="empty-line">No events yet.</p>
-        ))}
+      {showing && <Sent path={path + "/events"} />}
     </section>
   );
 }
 
-function NotificationEditor(p: { initial: string; id?: string; close: () => void; saved: () => void }) {
-  const [text, setText] = useState(p.initial);
-  const a = useAction();
-  const problems = parseDefinition(text).errors;
+function Sent(p: { path: string }) {
+  const { data: events, error } = useApi<NotificationEvent[]>(p.path, 15_000);
+  const [shown, setShown] = useState(PAGE);
+  const now = Math.max(useNow(), Date.now());
+  if (!events) return <Loading error={error} />;
+  if (!events.length) return <p className="note">It has not found anything yet.</p>;
   return (
-    <Modal title={p.id ? "Edit notification" : "New notification"} close={p.close} wide>
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          a.run(async () => {
-            const parsed = parseDefinition(text);
-            if (!parsed.body) throw Error(parsed.errors.join("\n"));
-            await api("/notifications" + (p.id ? "/" + p.id : ""), p.id ? "PUT" : "POST", parsed.body);
-            p.saved();
-          });
-        }}
-      >
-        <p className="hint">
-          SQL must return <code>dedup_key</code>, <code>text</code> and <code>metadata</code>. Recipients are @c:handle, @si:handle or webhook:&lt;id&gt;.{" "}
-          <a href="/docs/notifications" target="_blank">
-            Documentation <Icon name="external" />
-          </a>
-        </p>
-        <Textarea label="Definition (JSON)" className="code" rows={20} spellCheck={false} value={text} onChange={(e) => setText(e.currentTarget.value)} />
-        {problems.length ? (
-          <ul className="problems">
-            {problems.map((x, i) => (
-              <li key={i}>{x}</li>
-            ))}
-          </ul>
-        ) : (
-          <p className="valid">
-            <Icon name="check" /> Valid definition
-          </p>
-        )}
-        <ErrorText message={a.error} />
-        <div className="dialog-foot">
-          <Button type="button" variant="secondary" onClick={p.close}>
-            Cancel
-          </Button>
-          <Button type="submit" loading={a.busy}>
-            Save notification
-          </Button>
-        </div>
-      </form>
-    </Modal>
+    <>
+      <Timeline
+        label="What it sent"
+        now={now}
+        timeZone={Intl.DateTimeFormat().resolvedOptions().timeZone}
+        headingLevel={3}
+        maxHeight="24rem"
+        events={events.slice(0, shown).map((e) => ({ id: String(e.id), at: e.created_at, title: e.text, meta: e.dedup_key, icon: <Icon name="bell" size={14} /> }))}
+      />
+      {events.length > shown && (
+        <Button variant="secondary" size="sm" onClick={() => setShown(shown + PAGE * 2)}>
+          Show older
+        </Button>
+      )}
+    </>
   );
 }

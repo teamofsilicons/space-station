@@ -14,8 +14,7 @@
     "allowJs": false,
     "incremental": true,
     "types": ["node"],
-    "plugins": [{ "name": "next" }],
-    "paths": { "@/*": ["./src/*"] }
+    "plugins": [{ "name": "next" }]
   },
   "include": ["next-env.d.ts", "src", "lib", "next.config.ts", ".next/types/**/*.ts", ".next/dev/types/**/*.ts"],
   "exclude": ["node_modules"]

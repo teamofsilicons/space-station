@@ -3,23 +3,23 @@
 // address bar and to browser back/forward), the strip, the panes that keep every tab mounted so a
 // live window keeps running behind other tabs, and `Link`, which opens things the way Chrome does:
 // click here, ⌘/Ctrl-click or middle-click behind, ⌘⇧-click in front, ⇧-click in a split.
-import { Component, createContext, Fragment, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from "react";
-import { Button } from "@/components/silicon-ui/button/button";
-import { Tooltip } from "@/components/silicon-ui/tooltip/tooltip";
+import { Component, createContext, Fragment, memo, useContext, useEffect, useMemo, useRef, useState, type AnchorHTMLAttributes, type ComponentType, type ErrorInfo, type MouseEvent, type ReactNode, type Ref } from "react";
+import { Button } from "@teamofsilicons/silicon-ui/button";
 import * as T from "../lib/tabs";
-import type { Me, SpaceWindow, Table } from "../lib/api";
+import type { Me } from "../lib/api";
 import type { RunError } from "../lib/runtime";
-import { ErrorText, openMenu, store, TabContext, useStore, type MenuItem, type Mark as TabMark, type Resource, type Store, type TabApi } from "./ui";
+import { useWindows } from "./data";
+import { openMenu, type MenuItem } from "./menu";
+import { store, useStore, type Store } from "./store";
+import { TabContext, type Mark as TabMark, type TabApi } from "./tab";
+import { ErrorText, keys, Page } from "./ui";
 import { Icon, Mark } from "./icons";
 
-export type Toast = { text: string; title?: string; tone?: "ok" | "bad" | "note"; action?: { label: string; run: () => void } };
 /** The station a page works in; one object for the life of the workspace. */
 export type Workspace = {
   actor: string;
   me: Me;
   tabs: Tabs;
-  /** A toast; one with a `key` already shown is not shown again (every window tab hears each notification). */
-  toast: (t: Toast & { key?: string }) => void;
   palette: () => void;
   create: (kind: "table" | "window") => void;
   dev: () => void;
@@ -28,9 +28,6 @@ export type Workspace = {
 };
 export const WorkspaceContext = createContext<Workspace | undefined>(undefined);
 export const useWorkspace = () => useContext(WorkspaceContext)!;
-/** The actor's tables and windows, polled by the workspace; they change while the workspace stays. */
-export const ListsContext = createContext<{ tables: Resource<Table[]>; windows: Resource<SpaceWindow[]> } | undefined>(undefined);
-export const useLists = () => useContext(ListsContext)!;
 
 export const KIND_ICON: Record<T.Kind, string> = {
   home: "home",
@@ -178,30 +175,27 @@ export function createTabs(actor: string, home: string, first: string, context: 
 export const useTabs = () => useStore(useWorkspace().tabs.store);
 
 /** A link inside the workspace; `reuse` switches to a tab already showing it instead of navigating. */
-export function Link(p: { href: string; className?: string; title?: string; reuse?: boolean; children: ReactNode }) {
+export function Link({ reuse, onClick, ...anchor }: AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; reuse?: boolean; ref?: Ref<HTMLAnchorElement> }) {
   const ws = useWorkspace();
   const tab = useContext(TabContext);
   return (
     <a
-      href={p.href}
-      className={p.className}
-      title={p.title}
+      {...anchor}
       onClick={(e) => {
+        onClick?.(e);
         if (e.defaultPrevented || e.button !== 0 || e.altKey) return;
         e.preventDefault();
         const how: T.How = e.metaKey || e.ctrlKey ? (e.shiftKey ? "tab" : "background") : e.shiftKey ? "split" : "here";
-        if (how === "here" && tab) tab.go(p.href);
-        else if (p.reuse) ws.tabs.reveal(p.href, how);
-        else ws.tabs.open(p.href, how);
+        if (how === "here" && tab) tab.go(anchor.href);
+        else if (reuse) ws.tabs.reveal(anchor.href, how);
+        else ws.tabs.open(anchor.href, how);
       }}
       onAuxClick={(e) => {
         if (e.button !== 1) return;
         e.preventDefault();
-        ws.tabs.open(p.href, "background");
+        ws.tabs.open(anchor.href, "background");
       }}
-    >
-      {p.children}
-    </a>
+    />
   );
 }
 
@@ -213,9 +207,9 @@ export function tabMenu(ws: Workspace, id: string): MenuItem[] {
     i = s.tabs.findIndex((x) => x.id === id),
     pane = s.panes.indexOf(id);
   return [
-    { label: "New tab to the right", icon: "plus", run: () => t.open(t.home, "tab") },
+    { label: "New tab to the right", icon: "plus", keys: keys("⌥T"), run: () => t.open(t.home, "tab") },
     { label: "Reload", icon: "reload", run: () => t.reload(id) },
-    { label: "Duplicate", icon: "duplicate", run: () => t.duplicate(id) },
+    { label: "Duplicate", icon: "copy", run: () => t.duplicate(id) },
     { label: tab.pinned ? "Unpin" : "Pin", icon: "pin", run: () => t.pin(id) },
     pane >= 0 && s.panes.length > 1
       ? { label: "Close split pane", icon: "split", run: () => t.unsplit(pane) }
@@ -223,10 +217,10 @@ export function tabMenu(ws: Workspace, id: string): MenuItem[] {
     { label: "Copy link", icon: "link", run: () => navigator.clipboard?.writeText(location.origin + tab.path) },
     { label: "Open in a browser tab", icon: "external", run: () => window.open(tab.path, "_blank") },
     "-",
-    { label: "Close", icon: "x", run: () => t.close([id]) },
+    { label: "Close", icon: "x", keys: keys("⌥W"), run: () => t.close([id]) },
     { label: "Close other tabs", disabled: s.tabs.length < 2, run: () => t.close(s.tabs.filter((x) => x.id !== id && !x.pinned).map((x) => x.id)) },
     { label: "Close tabs to the right", disabled: i === s.tabs.length - 1, run: () => t.close(s.tabs.slice(i + 1).map((x) => x.id)) },
-    { label: "Reopen closed tab", icon: "reload", disabled: !s.closed.length, run: t.reopen },
+    { label: "Reopen closed tab", icon: "reload", keys: keys("⌥⇧T"), disabled: !s.closed.length, run: t.reopen },
   ];
 }
 
@@ -293,14 +287,17 @@ export function TabStrip() {
           >
             <span className="tab-icon">
               {kind === "home" ? <Mark size={13} /> : <Icon name={KIND_ICON[kind || "home"]} />}
-              {mark?.live && <i className={`live-dot ${mark.live}`} />}
+              {mark?.live && <i className={`dot ${mark.live}`} />}
             </span>
             {!tab.pinned && (
               <>
                 <span className="tab-title">{tab.title}</span>
                 {mark?.activity && <i className="activity" title="Updated while in the background" />}
-                <button
+                <Button
+                  variant="ghost"
+                  size="xs"
                   className="tab-close"
+                  tabIndex={-1}
                   aria-label={`Close ${tab.title}`}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -308,17 +305,15 @@ export function TabStrip() {
                   }}
                 >
                   <Icon name="x" size={14} />
-                </button>
+                </Button>
               </>
             )}
           </div>
         );
       })}
-      <Tooltip content="New tab (⌥T)" side="bottom">
-        <button className="new-tab" aria-label="New tab" onClick={() => t.open(t.home, "tab", true)}>
-          <Icon name="plus" />
-        </button>
-      </Tooltip>
+      <Button variant="ghost" size="xs" className="new-tab" aria-label="New tab" title={`New tab (${keys("⌥T")})`} onClick={() => t.open(t.home, "tab", true)}>
+        <Icon name="plus" />
+      </Button>
     </div>
   );
 }
@@ -326,7 +321,7 @@ export function TabStrip() {
 /** Crumbs for the pane toolbar: where this tab is, each step a link back up. */
 function Crumbs(p: { path: string; title: string }) {
   const ws = useWorkspace();
-  const windows = useContext(ListsContext)?.windows.data;
+  const windows = useWindows().data;
   const o = `/a/${ws.actor}`;
   const r = T.route(p.path);
   let steps: { label: string; href?: string }[] = [{ label: "Not found" }];
@@ -338,7 +333,7 @@ function Crumbs(p: { path: string; title: string }) {
       code: [["Space Windows", `${o}/windows`], [name, `${o}/windows/${r.id}`]],
       docs: r.id ? [["Docs", `${o}/docs`]] : [],
     };
-    const here = { home: "New tab", table: r.id, window: name, code: "Code", docs: r.id ? p.title : "Docs" } as Partial<Record<T.Kind, string>>;
+    const here = { table: r.id, window: name, code: "Code", docs: r.id ? p.title : "Docs" } as Partial<Record<T.Kind, string>>;
     steps = [...(up[r.kind] || []).map(([label, href]) => ({ label, href })), { label: here[r.kind] ?? T.titleOf(p.path) }];
   }
   return (
@@ -360,7 +355,8 @@ function Crumbs(p: { path: string; title: string }) {
   );
 }
 
-/** A page that throws shows its error in its own tab, with a way to try again. */
+/** A page that throws shows its error in its own tab, with a way to try again. Code that cannot be
+ * fetched usually means a newer station was published, which a reload brings. */
 class Boundary extends Component<{ children: ReactNode }, { error?: Error }> {
   state: { error?: Error } = {};
   static getDerivedStateFromError(error: Error) {
@@ -370,14 +366,16 @@ class Boundary extends Component<{ children: ReactNode }, { error?: Error }> {
     console.error(error, info.componentStack);
   }
   render() {
-    if (!this.state.error) return this.props.children;
+    const { error } = this.state;
+    if (!error) return this.props.children;
+    const outdated = error.name === "ChunkLoadError" || /load chunk|dynamically imported/i.test(error.message);
     return (
-      <div className="page-body">
-        <ErrorText message={this.state.error.message} />
-        <Button variant="secondary" onClick={() => this.setState({ error: undefined })}>
-          Try again
+      <Page title={outdated ? "This page could not be fetched" : "This page stopped working"} className="narrow">
+        <ErrorText title={outdated ? "Reload to get the current Space Station" : "What went wrong"} message={error.message} />
+        <Button variant="secondary" onClick={() => (outdated ? location.reload() : this.setState({ error: undefined }))}>
+          {outdated ? "Reload" : "Try again"}
         </Button>
-      </div>
+      </Page>
     );
   }
 }
@@ -387,13 +385,11 @@ const PageHost = memo(function PageHost(p: { page: ComponentType }) {
   return <p.page />;
 });
 
-function ToolButton(p: { label: string; icon: string; disabled?: boolean; onClick: (e: React.MouseEvent<HTMLButtonElement>) => void }) {
+function ToolButton(p: { label: string; icon: string; disabled?: boolean; onClick: (e: MouseEvent<HTMLButtonElement>) => void }) {
   return (
-    <Tooltip content={p.label} side="bottom">
-      <Button variant="ghost" size="sm" className="icon" aria-label={p.label} disabled={p.disabled} onClick={p.onClick}>
-        <Icon name={p.icon} />
-      </Button>
-    </Tooltip>
+    <Button variant="ghost" size="xs" className={`tool tool-${p.icon}`} aria-label={p.label} title={p.label} disabled={p.disabled} onClick={p.onClick}>
+      <Icon name={p.icon} />
+    </Button>
   );
 }
 
@@ -439,15 +435,17 @@ const Frame = memo(function Frame(p: { id: string; pages: Record<T.Kind, Compone
         onPointerDown={() => visible && t.focus(pane)}
       >
         <div className="toolbar">
-          <ToolButton label="Back (⌥←)" icon="back" disabled={!tab.back.length} onClick={() => t.walk(p.id, -1)} />
-          <ToolButton label="Forward (⌥→)" icon="forward" disabled={!tab.forward.length} onClick={() => t.walk(p.id, 1)} />
+          <ToolButton label={`Back (${keys("⌥←")})`} icon="back" disabled={!tab.back.length} onClick={() => t.walk(p.id, -1)} />
+          <ToolButton label={`Forward (${keys("⌥→")})`} icon="forward" disabled={!tab.forward.length} onClick={() => t.walk(p.id, 1)} />
           <ToolButton label="Reload this tab" icon="reload" onClick={() => t.reload(p.id)} />
-          <div className="omnibox" onClick={(e) => !(e.target as HTMLElement).closest("a") && ws.palette()}>
-            <Icon name={KIND_ICON[r?.kind || "home"]} />
+          <div className="omnibox" onClick={(e) => !(e.target as HTMLElement).closest("a, button") && ws.palette()}>
             <Crumbs path={tab.path} title={tab.title} />
-            <kbd>⌘K</kbd>
+            <Button variant="ghost" size="xs" className="omnibox-search" aria-label="Search everything" title={`Search everything (${keys("⌘K")})`} onClick={ws.palette}>
+              <Icon name="search" size={14} />
+              <kbd>{keys("⌘K")}</kbd>
+            </Button>
           </div>
-          {s.panes.length < T.MAX_PANES && <ToolButton label="Split view (⌥\)" icon="split" onClick={() => t.open(t.home, "split")} />}
+          {s.panes.length < T.MAX_PANES && <ToolButton label={`Split view (${keys("⌥\\")})`} icon="split" onClick={() => t.open(t.home, "split")} />}
           {s.panes.length > 1 && <ToolButton label="Close this pane" icon="x" onClick={() => t.unsplit(pane)} />}
           <ToolButton label="Tab menu" icon="more" onClick={(e) => openMenu(e, tabMenu(ws, p.id))} />
         </div>
@@ -483,11 +481,9 @@ const Frame = memo(function Frame(p: { id: string; pages: Record<T.Kind, Compone
 function NotFound() {
   const ws = useWorkspace();
   return (
-    <div className="page-body narrow">
-      <h1>Page not found</h1>
-      <p className="muted">Nothing lives at this address for {ws.me.id}.</p>
-      <Link href={`/a/${ws.actor}`}>Open a new tab page</Link>
-    </div>
+    <Page title="Page not found" about={`Nothing lives at this address for ${ws.me.id}.`} className="narrow">
+      <Link href={ws.tabs.home}>Go to Home</Link>
+    </Page>
   );
 }
 
@@ -498,8 +494,12 @@ export function Panes(p: { pages: Record<T.Kind, ComponentType> }) {
   const [resizing, setResizing] = useState(false);
   // Frames mount in the order tabs were opened and never move: CSS `order` places them, because
   // moving a node that holds an iframe reloads it — pinning or dragging a tab must not.
+  // A tab restored from the last visit sleeps until it is looked at, unless it is a window: those run.
   const mounted = useRef<string[]>([]);
-  const ids = s.tabs.map((x) => x.id);
+  const asleep = useRef<Set<string> | undefined>(undefined);
+  asleep.current ??= new Set(s.tabs.filter((x) => !s.panes.includes(x.id) && !/^window|^code/.test(T.route(x.path)?.kind || "")).map((x) => x.id));
+  s.panes.forEach((id) => asleep.current!.delete(id));
+  const ids = s.tabs.map((x) => x.id).filter((id) => !asleep.current!.has(id));
   mounted.current = [...mounted.current.filter((id) => ids.includes(id)), ...ids.filter((id) => !mounted.current.includes(id))];
   // Dragging the gap between panes i and i+1 trades width between just those two.
   const resize = (i: number) => (e: React.PointerEvent<HTMLDivElement>) => {

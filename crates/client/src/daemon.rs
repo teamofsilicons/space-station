@@ -1,44 +1,60 @@
-//! The machine's one ingest daemon: accepts lines from any number of `SpaceClient`s over a unix
-//! socket, spools them, and ships the oldest unacked lines as one in-flight batch over a
-//! WebSocket. Whoever holds `<home>/daemon.lock` is
-//! the daemon; a `SpaceClient` runs this in-process when nobody does, and then its `flush` waits
-//! on the same spool for the server's acks. The socket is `<home>/daemon.sock` when that fits a
-//! socket address, else a short path under the temp dir ([`socket_path`]); the spool and the lock
-//! always live in the home.
+//! The machine's one ingest daemon: ships what the recorders of a home put in its spool, the oldest
+//! unacked lines as one in-flight batch over a WebSocket. A recorder writes the disk itself and
+//! then *rings*: a connection to the daemon's socket says "there is more", a byte back "I know". Nothing polls: a
+//! ring, a flush or a due ping wakes the send loop, and the WebSocket is read only for the reply
+//! to what was just sent.
+//!
+//! Whoever holds `<home>/spool/lock` is the daemon; a `SpaceClient` becomes it when nobody is, and
+//! then its `flush` waits on the same spool for the server's acks. The socket is
+//! `<home>/spool.sock` when that fits a socket address, else a short path under the temp dir
+//! ([`socket_path`]).
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
-use std::os::unix::net::UnixListener;
-#[cfg(unix)]
-pub(crate) use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 #[cfg(windows)]
-use uds_windows::UnixListener;
-#[cfg(windows)]
-pub(crate) use uds_windows::UnixStream;
+use uds_windows::{UnixListener, UnixStream};
 
 use space_station_shared::limits::BATCH_MAX;
-use space_station_shared::secrets::sha256_hex;
-use space_station_shared::wire::{Ack, Code, Entry};
+use space_station_shared::secrets::{parse_table_key, sha256_hex};
+use space_station_shared::wire::{Ack, Code};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Bytes, Message, WebSocket, stream::MaybeTlsStream};
+use uuid::Uuid;
 
-use crate::spool::{Batch, Spool};
-use crate::{Error, Hook, lock};
+use crate::spool::{self, Spool};
+use crate::{Error, Hook, local, lock};
 
+/// An idle connection is pinged this often, so proxies keep it and a dead one is noticed.
 const PING_EVERY: Duration = Duration::from_secs(20);
-const ACK_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often an idle send loop looks at the spool; also the socket read timeout.
-const POLL: Duration = Duration::from_millis(50);
+/// How long the server may take to connect, to ack a batch, or to answer a ping.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the first waiting record waits for company, so a busy machine sends ten frames a
+/// second and not one per record. A flush ends it early.
+const LINGER: Duration = Duration::from_millis(100);
+/// How often what is not delivered yet is forced from the kernel to the disk itself.
+const SYNC_EVERY: Duration = Duration::from_secs(1);
+/// How long a ring may go unanswered.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+const BACKOFF_MIN: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// A frame that got no ack is tried again at half the size, down to this.
+const BATCH_MIN: usize = 64 << 10;
 /// A unix socket path must be shorter than `sun_path`: 108 bytes on Linux, 104 on macOS and the
 /// BSDs. The daemon keeps its socket under the smaller of the two so one home works everywhere.
 pub const SOCKET_PATH_MAX: usize = 104;
+/// The daemons this process runs, by home: their spools are what a flush waits on, whichever
+/// client of the home asks.
+static HERE: Mutex<BTreeMap<PathBuf, Arc<Shared>>> = Mutex::new(BTreeMap::new());
 
+#[derive(Clone)]
 pub struct Config {
     pub home: PathBuf,
     pub url: String,
@@ -53,47 +69,113 @@ impl Default for Config {
 /// What a daemon says as it works — up, connected, sent, acked, reconnecting. The foreground
 /// daemon prints it; the one inside a `SpaceClient` keeps quiet, because a library does not write
 /// to its host's stderr.
-pub(crate) type Log = Arc<dyn Fn(fmt::Arguments<'_>) + Send + Sync>;
+type Log = Arc<dyn Fn(fmt::Arguments<'_>) + Send + Sync>;
 
-/// The spool and the signal fired after every ack, shared by the threads of one daemon — and,
-/// when that daemon runs inside a `SpaceClient`'s process, by that client's `flush`.
+/// What the threads of one daemon share, with the `flush` of every client of its home in this
+/// process.
 pub(crate) struct Shared {
-    pub spool: Mutex<Spool>,
+    state: Mutex<State>,
+    rang: Condvar,
     acked: Condvar,
 }
 
+struct State {
+    spool: Spool,
+    /// Somebody recorded since the last look.
+    rung: bool,
+    /// Something was recorded or delivered since the last sync.
+    dirty: bool,
+    /// Flushes waiting.
+    urgent: usize,
+}
+
 impl Shared {
-    pub fn open(home: &Path) -> io::Result<Arc<Shared>> {
-        Ok(Arc::new(Shared { spool: Mutex::new(Spool::open(home)?), acked: Condvar::new() }))
+    pub fn ring(&self) {
+        let mut state = lock(&self.state);
+        (state.rung, state.dirty) = (true, true);
+        self.rang.notify_all();
     }
 
-    /// Whether every line in the spool is acked by `deadline`.
+    /// Whether everything now in the spool is acked by `deadline`.
     pub fn wait_acked(&self, deadline: Instant) -> bool {
-        let mut spool = lock(&self.spool);
-        while spool.pending() {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
-            spool = self.acked.wait_timeout(spool, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        let mut state = lock(&self.state);
+        state.spool.scan();
+        let owed = state.spool.owed();
+        state.urgent += 1;
+        self.rang.notify_all();
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut state = wait_while(&self.acked, state, left, |state| !state.spool.has_acked(&owed));
+        state.urgent -= 1;
+        state.spool.has_acked(&owed)
+    }
+
+    /// Wait for something to send; `false` when nothing came within `PING_EVERY`.
+    fn wait_ready(&self, on_error: &Hook) -> bool {
+        let nothing = |state: &mut State| !state.rung && state.spool.waiting() == 0;
+        let mut state = wait_while(&self.rang, lock(&self.state), PING_EVERY, nothing);
+        if nothing(&mut state) {
+            return false;
         }
+        if state.spool.waiting() == 0 {
+            state = wait_while(&self.rang, state, LINGER, |state| state.urgent == 0);
+        }
+        state.rung = false;
+        state.spool.scan();
+        let trouble = std::mem::take(&mut state.spool.trouble);
+        // The hook is the caller's code, which may record or flush.
+        drop(state);
+        trouble.into_iter().for_each(|e| on_error(Error::Io(e)));
         true
     }
 
-    fn ack(&self, batch: &Batch) -> io::Result<()> {
-        let acked = lock(&self.spool).ack(batch);
-        self.acked.notify_all();
-        acked
+    /// Once a second while there is news: what is not delivered yet goes to the disk itself, and
+    /// what is delivered goes away.
+    fn tend(&self, dir: &Path, on_error: &Hook) {
+        loop {
+            let news = self.rang.wait_while(lock(&self.state), |state| !state.dirty);
+            news.unwrap_or_else(|poisoned| poisoned.into_inner()).dirty = false;
+            thread::sleep(SYNC_EVERY);
+            let late = {
+                let mut state = lock(&self.state);
+                state.spool.scan();
+                state.spool.sweep();
+                state.spool.unsynced()
+            };
+            // A directory only opens as a file on unix, where its entries need a sync of their own.
+            let dir = File::open(dir).ok().filter(|_| !late.is_empty());
+            for file in late.iter().chain(&dir) {
+                if let Err(e) = file.sync_data() {
+                    on_error(Error::Io(e));
+                }
+            }
+        }
     }
 }
 
-/// Where the daemon of `home` listens: `<home>/daemon.sock` when that fits a socket address, else
+/// Sleep on `signal` while `waiting` holds, for at most `limit`.
+fn wait_while<'a>(
+    signal: &Condvar,
+    state: MutexGuard<'a, State>,
+    limit: Duration,
+    waiting: impl FnMut(&mut State) -> bool,
+) -> MutexGuard<'a, State> {
+    signal.wait_timeout_while(state, limit, waiting).unwrap_or_else(|poisoned| poisoned.into_inner()).0
+}
+
+/// Where the daemon of `home` listens: `<home>/spool.sock` when that fits a socket address, else
 /// `<temp dir>/space-station-<hash of home>.sock`, so a long `SPACE_STATION_HOME` (or `SILICON_HOME`) costs nothing
 /// but the socket's location. Processes sharing a home share a temp dir, as one user's do.
 pub fn socket_path(home: &Path) -> PathBuf {
-    let path = home.join("daemon.sock");
+    let path = home.join("spool.sock");
     if path.as_os_str().len() < SOCKET_PATH_MAX {
         return path;
     }
-    let hash = &sha256_hex(&home.to_string_lossy())[..16];
-    std::env::temp_dir().join(format!("space-station-{hash}.sock"))
+    std::env::temp_dir().join(format!("space-station-{}.sock", short(home)))
+}
+
+/// `home` as a name.
+pub(crate) fn short(home: &Path) -> String {
+    sha256_hex(&home.to_string_lossy())[..16].into()
 }
 
 /// `e`, naming the path and the limit when the path itself is what the OS refused.
@@ -109,132 +191,128 @@ fn named(path: &Path, e: io::Error) -> io::Error {
     }
 }
 
-/// A client's end of the daemon's socket.
-pub(crate) fn connect(home: &Path) -> io::Result<UnixStream> {
-    let path = socket_path(home);
-    UnixStream::connect(&path).map_err(|e| named(&path, e))
+/// Whether a daemon is listening for `home`, how many of its records are not acked, and how many
+/// the server refused. Answers without a credential and without a network, because all of it is
+/// about this machine alone.
+pub fn status(home: &Path) -> Result<crate::DaemonStatus, Error> {
+    let (unacked, rejected) = spool::count(home)?;
+    let (home, socket) = (home.to_path_buf(), socket_path(home));
+    Ok(crate::DaemonStatus { running: UnixStream::connect(&socket).is_ok(), unacked, rejected, home, socket })
 }
 
-/// Whether a daemon is listening on this machine's socket, and how many spooled records it has
-/// not had acked: the highest seq in the spool minus the acked cursor. Answers without a
-/// credential and without a network, because both questions are about this machine alone.
-pub fn status(home: &Path) -> Result<crate::DaemonStatus, Error> {
-    #[derive(serde::Deserialize)]
-    struct Seq {
-        seq: u64,
+/// Queue the refused records of `rejected.jsonl` again — with `key`, only those of its table, and
+/// under it, for a table whose key was rotated. The next daemon to look delivers them; how many.
+pub fn retry(home: &Path, key: Option<&str>) -> Result<usize, Error> {
+    if key.is_some_and(|key| parse_table_key(key).is_none()) {
+        return Err(Error::InvalidKey);
     }
-    let read = |name: &str| fs::read_to_string(home.join(name));
-    let cursor: u64 = read("spool.cursor").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    let last = match File::open(home.join("spool.jsonl")) {
-        Ok(file) => BufReader::new(file).lines().map_while(Result::ok).filter(|l| !l.is_empty()).last(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(Error::Io(e)),
-    };
-    let last = last.and_then(|l| serde_json::from_str::<Seq>(&l).ok()).map_or(cursor, |l| l.seq);
-    let running = connect(home).is_ok();
-    let (home, socket) = (home.to_path_buf(), socket_path(home));
-    Ok(crate::DaemonStatus { running, unacked: last.saturating_sub(cursor), home, socket })
+    let count = spool::retry(home, key)?;
+    let _ = UnixStream::connect(socket_path(home));
+    Ok(count)
 }
 
 /// Run the daemon in the foreground until the process ends, logging every event to stderr.
 /// Fails when another daemon holds the lock or the home is unusable.
 pub fn run(config: Config) -> Result<(), Error> {
-    let lock = try_lock(&config.home)?.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::AddrInUse, format!("another daemon holds {}/daemon.lock", config.home.display()))
-    })?;
-    let listener = bind(&config.home)?;
-    let shared = Shared::open(&config.home)?;
+    let taken = format!("another daemon holds {}", config.home.join("spool").join("lock").display());
     let on_error: Hook = Arc::new(|e: Error| eprintln!("spacestation daemon: {e}"));
-    let log: Log = Arc::new(|what| eprintln!("spacestation daemon: {what}"));
-    serve(config, on_error, log, lock, listener, shared);
-    Ok(())
-}
-
-/// Create a private home and take the exclusive OS file lock: `None` when someone else
-/// holds it. The lock is released automatically when its file is dropped or the process exits.
-pub(crate) fn try_lock(home: &Path) -> io::Result<Option<File>> {
-    crate::local::private_dir(home)?;
-    let file = crate::local::open_private(
-        &home.join("daemon.lock"),
-        OpenOptions::new().write(true).create(true).truncate(false),
-    )?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    if !elect(&config, &on_error, Arc::new(|what| eprintln!("spacestation daemon: {what}")))? {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, taken).into());
+    }
+    loop {
+        thread::park();
     }
 }
 
-/// Unlink a stale socket, bind the daemon's socket, make it 0600. Only the lock holder calls this.
-pub(crate) fn bind(home: &Path) -> io::Result<UnixListener> {
-    let path = socket_path(home);
+/// The daemon of `home`, when it runs in this process.
+pub(crate) fn here(home: &Path) -> Option<Arc<Shared>> {
+    lock(&HERE).get(home).cloned()
+}
+
+/// Tell the daemon that there are new lines, wherever it runs, and become it when nobody is.
+/// `false` when the election was lost to somebody who does not listen yet, or no longer: ask again.
+pub(crate) fn ring(config: &Config, on_error: &Hook) -> io::Result<bool> {
+    if let Some(shared) = here(&config.home) {
+        shared.ring();
+        return Ok(true);
+    }
+    let path = socket_path(&config.home);
+    match UnixStream::connect(&path) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+            elect(config, on_error, Arc::new(|_| {}))
+        }
+        Err(e) => Err(named(&path, e)),
+        // The system still takes connections for a process that is dying; only a living one answers.
+        Ok(mut stream) => {
+            stream.set_read_timeout(Some(ANSWER_TIMEOUT))?;
+            Ok(stream.read(&mut [0]).is_ok_and(|bytes| bytes == 1))
+        }
+    }
+}
+
+/// Take the lock and start the daemon's threads; `false` when another process holds it.
+fn elect(config: &Config, on_error: &Hook, log: Log) -> io::Result<bool> {
+    let dir = spool::make(&config.home)?;
+    let Some(held) = local::try_lock(&dir.join("lock"))? else { return Ok(false) };
+    let path = socket_path(&config.home);
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| named(&path, e))?;
-    crate::local::private(&path, false)?;
-    Ok(listener)
-}
-
-/// Accept clients forever, one thread each, while another thread ships the spool. `_lock` is
-/// held until the process ends.
-pub(crate) fn serve(
-    config: Config,
-    on_error: Hook,
-    log: Log,
-    _lock: File,
-    listener: UnixListener,
-    shared: Arc<Shared>,
-) {
-    {
-        let s = lock(&shared.spool);
-        let (home, cursor, skipped) = (config.home.display(), s.cursor(), s.skipped);
-        log(format_args!("up at {home}, cursor {cursor}, {skipped} unparseable lines skipped"));
+    local::private(&path, false)?;
+    if let Err(e) = spool::import(&config.home) {
+        on_error(Error::Io(e));
     }
-    let (shipping, hook, log) = (shared.clone(), on_error.clone(), log.clone());
-    thread::spawn(move || ship(&shipping, &config, &hook, &log));
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                let (shared, hook) = (shared.clone(), on_error.clone());
-                thread::spawn(move || receive(stream, &shared.spool, &hook));
+    let state = State { spool: Spool::open(&config.home), rung: true, dirty: true, urgent: 0 };
+    let shared = Arc::new(Shared { state: Mutex::new(state), rang: Condvar::new(), acked: Condvar::new() });
+    lock(&HERE).insert(config.home.clone(), shared.clone());
+    log(format_args!("up at {}", config.home.display()));
+
+    let (rung, hook) = (shared.clone(), on_error.clone());
+    thread::spawn(move || {
+        for ring in listener.incoming() {
+            match ring {
+                Ok(mut stream) => {
+                    rung.ring();
+                    let _ = stream.write_all(b"\n");
+                }
+                // Out of file handles, most likely: that does not pass by asking faster.
+                Err(e) => {
+                    hook(Error::Io(e));
+                    thread::sleep(BACKOFF_MIN);
+                }
             }
-            Err(e) => on_error(Error::Io(e)),
         }
-    }
-}
-
-/// One client: every complete line is an `Entry`; the loop ends when the client hangs up.
-fn receive(stream: UnixStream, spool: &Mutex<Spool>, on_error: &Hook) {
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else { break };
-        let appended = match serde_json::from_str::<Entry>(&line) {
-            Ok(entry) => lock(spool).append(&entry).map(drop),
-            Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unreadable line from a client: {e}"))),
-        };
-        if let Err(e) = appended {
-            on_error(Error::Io(e));
-        }
-    }
+    });
+    let (tended, hook) = (shared.clone(), on_error.clone());
+    thread::spawn(move || tended.tend(&dir, &hook));
+    let (config, hook) = (config.clone(), on_error.clone());
+    thread::spawn(move || {
+        let _held = held;
+        ship(&shared, &config, &hook, &log);
+    });
+    Ok(true)
 }
 
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 
-/// Connect, ship until the socket fails, reconnect with backoff 1 s → 30 s. Forever.
+/// Connect, ship until the socket fails, reconnect. Forever.
 fn ship(shared: &Shared, config: &Config, on_error: &Hook, log: &Log) {
     let url = ws_url(&config.url);
-    let mut backoff = Duration::from_secs(1);
+    let (mut backoff, mut max) = (BACKOFF_MIN, BATCH_MAX);
     loop {
         let error = match connect_ws(&url) {
             Ok(mut ws) => {
                 log(format_args!("connected to {url}"));
-                backoff = Duration::from_secs(1);
-                session(&mut ws, shared, on_error, log)
+                session(&mut ws, shared, on_error, log, &mut backoff, &mut max)
             }
             Err(e) => e,
         };
         on_error(error);
-        log(format_args!("reconnecting in {backoff:?}"));
-        thread::sleep(backoff);
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        // Give or take half: a server restart cuts every machine off at the same moment, and they
+        // must not all come back at the same moment too.
+        let wait = backoff.mul_f64(0.5 + Uuid::new_v4().as_u128() as f64 / u128::MAX as f64);
+        log(format_args!("reconnecting in {wait:.1?}"));
+        thread::sleep(wait);
+        backoff = (backoff * 2).min(BACKOFF_MAX);
     }
 }
 
@@ -245,10 +323,9 @@ fn ws_url(base: &str) -> String {
     format!("{base}/api/ws/ingest")
 }
 
-/// TCP with a 10 s connect timeout, then TLS and the WebSocket handshake; afterwards the socket
-/// reads time out every `POLL` so the send loop can watch the spool between frames. Every address
-/// the host resolves to is tried in turn — a dual-stack `localhost` hands out `::1` first and an
-/// IPv4-only server is behind it — and the error that ends the last attempt names its address.
+/// TCP with a 10 s connect timeout, then TLS and the WebSocket handshake. Every address the host
+/// resolves to is tried in turn — a dual-stack `localhost` hands out `::1` first and an IPv4-only
+/// server is behind it — and the error that ends the last attempt names its address.
 fn connect_ws(url: &str) -> Result<Ws, Error> {
     let uri: tungstenite::http::Uri = url.parse().map_err(|e| Error::Ws(format!("{url}: {e}")))?;
     let host = uri.host().ok_or_else(|| Error::Ws(format!("{url}: no host")))?.trim_matches(['[', ']']);
@@ -262,97 +339,98 @@ fn connect_ws(url: &str) -> Result<Ws, Error> {
                 .ok()
         })
         .ok_or_else(|| refused.map_or_else(|| Error::Ws(format!("{host} did not resolve")), Error::Io))?;
-    tcp.set_read_timeout(Some(ACK_TIMEOUT))?;
-    tcp.set_write_timeout(Some(ACK_TIMEOUT))?;
-    let socket = tcp.try_clone()?;
+    tcp.set_nodelay(true)?;
+    tcp.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    tcp.set_write_timeout(Some(REPLY_TIMEOUT))?;
     let mut request = url.into_client_request().map_err(|e| Error::Ws(e.to_string()))?;
     // The production gateway requires a User-Agent; omit versions and device information.
     request
         .headers_mut()
         .insert(tungstenite::http::header::USER_AGENT, tungstenite::http::HeaderValue::from_static("space-station"));
     let (ws, _) = tungstenite::client_tls(request, tcp).map_err(|e| Error::Ws(e.to_string()))?;
-    socket.set_read_timeout(Some(POLL))?;
     Ok(ws)
 }
 
-/// One connection: one batch in flight, acked within 30 s; a ping every 20 s whose pong must
-/// arrive before the next one. Returns the error that ended it.
-fn session(ws: &mut Ws, shared: &Shared, on_error: &Hook, log: &Log) -> Error {
-    let mut in_flight: Option<(Batch, Instant)> = None;
-    let (mut last_ping, mut awaiting_pong) = (Instant::now(), false);
+/// One connection, one exchange at a time: a batch and its ack, or on an idle connection a ping and
+/// its pong. Only a finished exchange proves the server works and resets `backoff`. Returns the
+/// error that ended it.
+fn session(ws: &mut Ws, shared: &Shared, on_error: &Hook, log: &Log, backoff: &mut Duration, max: &mut usize) -> Error {
     loop {
-        if in_flight.is_none() && lock(&shared.spool).pending() {
-            match lock(&shared.spool).batch(BATCH_MAX) {
-                Err(e) => return Error::Io(e),
-                Ok(None) => {}
-                Ok(Some(mut batch)) => {
-                    batch.errors.drain(..).for_each(|e| on_error(e));
-                    if batch.count == 0 {
-                        if let Err(e) = shared.ack(&batch) {
-                            return Error::Io(e);
-                        }
-                        continue;
-                    }
-                    if let Err(e) = ws.send(Message::text(std::mem::take(&mut batch.frame))) {
-                        return Error::Ws(e.to_string());
-                    }
-                    log(format_args!("sent batch {} with {} records", batch.id, batch.count));
-                    in_flight = Some((batch, Instant::now()));
-                }
-            }
+        let done = match shared.wait_ready(on_error) {
+            true => deliver(ws, shared, on_error, log, max),
+            false => exchange(ws, Message::Ping(Bytes::new()), |m| Ok(matches!(m, Message::Pong(_)).then_some(()))),
+        };
+        if let Err(e) = done {
+            return e;
         }
-        match ws.read() {
-            Ok(Message::Text(text)) => {
-                let Ok(ack) = serde_json::from_str::<Ack>(&text) else {
-                    return Error::Ws(format!("unreadable ack: {text}"));
-                };
-                match in_flight.take() {
-                    Some((batch, _)) if batch.id == ack.batch_id => {
-                        if let Err(e) = settle(&batch, ack, shared, on_error, log) {
-                            return Error::Io(e);
-                        }
-                    }
-                    other => in_flight = other,
-                }
-            }
-            Ok(Message::Pong(_)) => awaiting_pong = false,
-            Ok(Message::Close(_)) => return Error::Ws("server closed the connection".into()),
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(e))
-                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
-            Err(e) => return Error::Ws(e.to_string()),
-        }
-        if let Some((batch, sent)) = &in_flight
-            && sent.elapsed() > ACK_TIMEOUT
-        {
-            return Error::Ws(format!("no ack for batch {} within {ACK_TIMEOUT:?}", batch.id));
-        }
-        if last_ping.elapsed() > PING_EVERY {
-            if awaiting_pong {
-                return Error::Ws("missed pong".into());
-            }
-            if let Err(e) = ws.send(Message::Ping(Bytes::new())) {
-                return Error::Ws(e.to_string());
-            }
-            (last_ping, awaiting_pong) = (Instant::now(), true);
-        }
+        *backoff = BACKOFF_MIN;
     }
 }
 
-/// Apply an ack: duplicates are silently accepted, every other rejection is reported, and the
-/// cursor moves past the whole batch either way. A frame-level code cannot be fixed by resending.
-fn settle(batch: &Batch, ack: Ack, shared: &Shared, on_error: &Hook, log: &Log) -> io::Result<()> {
-    if let Some(code) = ack.code {
-        on_error(Error::Ws(format!("batch {} refused as {code:?}, its {} records are dropped", batch.id, batch.count)));
-    }
-    let rejected = ack.rejected.len();
-    for r in ack.rejected {
-        if r.code != Code::Duplicate {
-            on_error(Error::Rejected { record_id: r.record_id, code: r.code, reason: r.reason });
+/// Send `message` and read until `reply` recognises its answer.
+fn exchange<T>(ws: &mut Ws, message: Message, reply: impl Fn(Message) -> Result<Option<T>, Error>) -> Result<T, Error> {
+    ws.send(message).map_err(|e| Error::Ws(e.to_string()))?;
+    let sent = Instant::now();
+    while sent.elapsed() < REPLY_TIMEOUT {
+        match ws.read() {
+            Ok(Message::Close(_)) => return Err(Error::Ws("server closed the connection".into())),
+            Ok(message) => {
+                if let Some(answer) = reply(message)? {
+                    return Ok(answer);
+                }
+            }
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+            {
+                break;
+            }
+            Err(e) => return Err(Error::Ws(e.to_string())),
         }
     }
-    log(format_args!("ack {}: {} accepted, {rejected} rejected", batch.id, batch.count.saturating_sub(rejected)));
-    shared.ack(batch)
+    Err(Error::Ws(format!("no reply within {REPLY_TIMEOUT:?}")))
+}
+
+/// Ship the oldest unacked lines and apply their ack: duplicates are silently accepted, every other
+/// rejection is reported and set aside, and the cursor moves past the whole batch.
+fn deliver(ws: &mut Ws, shared: &Shared, on_error: &Hook, log: &Log, max: &mut usize) -> Result<(), Error> {
+    let Some(mut batch) = lock(&shared.state).spool.batch(*max)? else { return Ok(()) };
+    // Until its ack says otherwise the frame was too much for somebody on the way.
+    *max = (*max / 2).max(BATCH_MIN);
+    let (id, count, sent) = (batch.id, batch.count, Instant::now());
+    let mut ack = Ack::ok(id);
+    if count > 0 {
+        // Anything but this batch's ack, such as a late one, is not the answer.
+        ack = exchange(ws, Message::text(std::mem::take(&mut batch.frame)), |message| match message {
+            Message::Text(text) => serde_json::from_str::<Ack>(&text)
+                .map(|ack| (ack.batch_id == id).then_some(ack))
+                .map_err(|_| Error::Ws(format!("unreadable ack: {text}"))),
+            _ => Ok(None),
+        })?;
+    }
+    if let Some(code) = ack.code {
+        if count > 1 {
+            return Err(Error::Ws(format!("a batch of {count} records was refused as {code:?}")));
+        }
+        ack.rejected = lock(&shared.state).spool.all_of(&batch, code)?;
+    }
+    ack.rejected.retain(|r| r.code != Code::Duplicate);
+    let acked = {
+        let mut state = lock(&shared.state);
+        state.dirty = true;
+        state.spool.ack(&batch, &ack.rejected)
+    };
+    shared.acked.notify_all();
+    shared.rang.notify_all();
+    acked?;
+    *max = (*max * 4).min(BATCH_MAX);
+    log(format_args!("batch {id}: {count} records, {} rejected, {:.0?}", ack.rejected.len(), sent.elapsed()));
+    for r in ack.rejected {
+        on_error(Error::Rejected { record_id: r.record_id, code: r.code, reason: r.reason });
+    }
+    for line in batch.unreadable {
+        on_error(Error::Local(format!("an unreadable line of the spool was set aside: {line:.80}")));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -363,6 +441,7 @@ mod tests {
     use tungstenite::handshake::server::{Request, Response};
 
     #[test]
+    #[allow(clippy::result_large_err)] // tungstenite's own callback type
     fn websocket_handshake_supplies_generic_user_agent_for_gateway_compatibility() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

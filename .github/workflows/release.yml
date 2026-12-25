@@ -39,9 +39,9 @@ jobs:
           TARGET: ${{ matrix.target }}
           EXE: ${{ matrix.suffix }}
         run: |
-          cargo build -p space-station-cli --release --locked --target "$TARGET"
+          cargo build -p space-station-cli --profile cli --locked --target "$TARGET"
           mkdir -p "artifacts/$TARGET/release"
-          cp "target/$TARGET/release/spacestation$EXE" "artifacts/$TARGET/release/spacestation$EXE"
+          cp "target/$TARGET/cli/spacestation$EXE" "artifacts/$TARGET/release/spacestation$EXE"
           "artifacts/$TARGET/release/spacestation$EXE" --version
           "artifacts/$TARGET/release/spacestation$EXE" --help
           "artifacts/$TARGET/release/spacestation$EXE" accounts --json
@@ -71,6 +71,7 @@ jobs:
       - name: Package release archives
         run: |
           npm pack ./packages/space-station --pack-destination apps/web/public/downloads
+          npm ci --prefix packages/space-station-web
           npm pack ./packages/space-station-web --pack-destination apps/web/public/downloads
           python3 scripts/package-cli-release.py
       - name: Sign checksums

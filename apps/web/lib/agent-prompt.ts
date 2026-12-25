@@ -36,7 +36,10 @@ Rules
 ## SQL
 - FROM <table_id> for any table listed above (tables are logical; the server rewrites them).
   Read-only, exactly one SELECT. Columns: cursor, record_id, event_ts_ms, registered_ts_ms,
-  metadata (JSON), record (JSON: what the app sent).
+  metadata (JSON: where it came from), record (JSON: what the app sent).
+- metadata paths the packages fill, when they apply: app.version, app.env, os.name, browser.name,
+  device.type, page.path, session.id, user.id, campaign.source, geo.country, geo.city, host.name,
+  process.name, load.cpu_pct, load.ram_pct. The rest of a record's metadata: SELECT metadata FROM … LIMIT 1.
 - JSON paths need a cast: record.amount::Float64, record.id::String, record.tags::Array(String).
   64-bit integers inside record arrive as JSON numbers, so big ids must be sent as strings.
 - In result rows cursor, event_ts_ms and registered_ts_ms are numbers; every other 64-bit integer

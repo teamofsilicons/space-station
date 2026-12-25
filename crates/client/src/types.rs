@@ -244,12 +244,15 @@ pub struct DevError {
 }
 
 /// The local ingest daemon: whether one is listening on this machine's socket, how many records
-/// are still waiting in the spool for the server to acknowledge them, and where both live — the
+/// are still waiting in the spool for the server to acknowledge them, how many it refused (kept
+/// in `<home>/rejected.jsonl` for [`daemon::retry`](crate::daemon::retry)), and where all live — the
 /// socket moves to the temp dir when the home is too long for a socket address.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub running: bool,
     pub unacked: u64,
+    #[serde(default)]
+    pub rejected: u64,
     pub home: PathBuf,
     pub socket: PathBuf,
 }

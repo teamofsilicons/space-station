@@ -114,13 +114,18 @@ spacestation token rotate
 spacestation query "select record.price::Float64 as price from orders order by cursor desc limit 5"
 spacestation errors                                        # notification and delivery dev errors
 
+spacestation monitor --table-key "$TABLE_KEY" --every 10s  # this machine's cpu, memory, disks, network, processes
+
 spacestation daemon                                        # the ingest daemon, in the foreground
-spacestation daemon status                                 # is one running, and what does it still owe
+spacestation daemon status                                 # is one running, what does it still owe, what was refused
+spacestation daemon retry                                  # queue the refused records again; --table-key NEW after a rotation
 ```
 
-`record` needs only a table key, without signing in. It uses the Rust client's sanitization,
-disk spool and shared daemon. It waits up to five seconds for delivery when it owns the daemon;
-with a daemon already running, it waits until that daemon has spooled the record.
+`record` and `monitor` need only a table key, without signing in. A record is on disk before it is
+sent and stays there until the server has it. `record` waits up to five seconds for delivery when it
+owns the daemon; with a daemon already running, it waits until that daemon knows of the record. Exit
+code 4 means not delivered yet: the record is saved, so do not send it again. Every record says which
+machine it comes from (`SPACE_STATION_ENRICH=0` turns that off).
 
 The notification file holds the two arguments a definition takes: `{"def": {name, description?,
 triggers, sql, delay?, cooldown?}, "recipients": [...]}`. On `edit`, absent recipients
@@ -142,9 +147,10 @@ with a page worth seeing prints its link on stderr and `windows open` opens it. 
 stdout alone with a one-line note on stderr, so `spacestation tables create orders > key.txt`
 captures just the key.
 
-Failures are `error: <code>: <message>` on stderr with exit code 1, where `code` is the backend's
-own snake_case code (or `local`, `transport`, `io` for what never reached it) — branch on that,
-never on the message. Confirmed expiry or revocation requires signing in again; temporary
+Failures are `error: <code>: <message>` on stderr, where `code` is the backend's
+own snake_case code (or `not_signed_in`, `local`, `transport`, `io` for what never reached it) —
+branch on that, never on the message. Exit codes: 0 done, 1 refused or failed, 2 wrong usage, 3 sign
+in first, 4 not reachable, try again. Confirmed expiry or revocation requires signing in again; temporary
 failures leave the stored session intact.
 
 ## Environment
@@ -158,7 +164,8 @@ failures leave the stored session intact.
 | `SPACE_STATION_TOKEN` | — | the short-lived token `auth` exchanges, when it is not an argument |
 | `SPACE_STATION_API_KEY` | — | act as this `apikey-` key |
 | `SPACE_STATION_ACCESS_TOKEN` | — | act as this `spacewindow-` token |
-| `SPACE_STATION_TABLE_KEY` | — | the ingest key used by `record` |
+| `SPACE_STATION_TABLE_KEY` | — | the ingest key used by `record` and `monitor` |
+| `SPACE_STATION_ENRICH` | — | `0` leaves the description of the machine out of records |
 
 An empty variable is the same as an unset one. Nothing here reads a `.env` file or talks directly to Silicon Accounts,
 so a local stack is one variable:

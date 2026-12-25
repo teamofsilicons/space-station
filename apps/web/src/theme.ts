@@ -16,7 +16,6 @@ const read = (): Theme => {
 };
 const apply = (t: Theme) => {
   document.documentElement.dataset.theme = t === "system" ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : t;
-  document.documentElement.dataset.accent = "blue";
 };
 
 const listeners = new Set<() => void>();

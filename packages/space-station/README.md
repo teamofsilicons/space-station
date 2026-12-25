@@ -92,7 +92,7 @@ in a `node --permission` child with an empty environment (CLI).
    goes first; tools go ahead of subscriptions.
 7. The state is sent to the server on every change (at most once a second) and at least every
    10 s, so the window is `is_live` while a run is connected.
-8. When the socket drops the runtime reconnects (1 s → 30 s backoff), re-subscribes, resends the
+8. When the socket drops the runtime reconnects (1 s → 30 s backoff, each wait varied by half so a room of viewers does not return at once), re-subscribes, resends the
    SiliconJSON and catches up from its cursors. A close in the 4xxx range is the server refusing
    the credential (4401) or the actor (4403): its reason becomes a dev error and there is no
    retry, because the same credential would only be refused again.

@@ -1,5 +1,5 @@
 // The one way pages talk to the backend: same-origin `/api`, JSON in, JSON out, `{error}` thrown
-// as `ApiError`. Also the response shapes the pages rely on and the two hooks every page uses.
+// as `ApiError`. Also the response shapes the pages rely on.
 
 import type { NotificationDef } from "./notification-def";
 
@@ -13,9 +13,11 @@ export class ApiError extends Error {
   }
 }
 
+const unreachable = (status: number) => new ApiError("backend_unreachable", "Space Station did not answer. Try again in a moment.", status);
+
 type Envelope = { error?: { code: string; message: string } };
 
-/** Fires on every 401, whichever widget asked: the session is gone. The shell listens and re-checks /me. */
+/** Fires when the session is gone or another account was chosen, whichever widget asked. The front door listens and re-checks /me. */
 export const signedOut = new EventTarget();
 let accountContext: string | undefined;
 export function currentContext() { return accountContext; }
@@ -38,8 +40,12 @@ export async function api<T = void>(
   const context = accountContext;
   const res = await fetch(`/api${path}`, {
     method,
+    // A reading that hangs would hold up its polls; a change is left to finish.
+    signal: method === "GET" ? AbortSignal.timeout(30_000) : undefined,
     headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...(context ? { "x-spacestation-context": context } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
+  }).catch(() => {
+    throw unreachable(0);
   });
   const data =
     res.status === 204
@@ -52,12 +58,10 @@ export async function api<T = void>(
     if (path === "/me" && (data as Me | undefined)?.context_id) establishContext((data as unknown as Me).context_id);
     return data as T;
   }
-  // Every backend error carries `{error}`; a bare status is the API proxy (or a proxy) answering for a backend that did not.
-  const { code, message } = data?.error ?? {
-    code: "backend_unreachable",
-    message: "the backend did not answer",
-  };
-  throw new ApiError(code, message, res.status);
+  // Every backend error carries `{error}`; a bare status is a proxy answering for a backend that did not.
+  if (!data?.error) throw unreachable(res.status);
+  if (data.error.code === "context_changed") signedOut.dispatchEvent(new Event("signedout"));
+  throw new ApiError(data.error.code, data.error.message, res.status);
 }
 
 export function wsUrl(override?: string) {
@@ -88,11 +92,11 @@ export type Table = {
   created_at: string;
   retired_at: string | null;
 };
-export type Overview = {
-  tables: number;
-  records: number;
-  top: { id: string; records: number }[];
-  avg_lag_ms: number | null;
+/** Records per table over a window, in equal steps; the last step is still filling. */
+export type Activity = {
+  step_ms: number;
+  from_ms: number;
+  tables: { id: string; records: number; per_s: number; lag_ms: number | null; counts: number[] }[];
 };
 /** One named pair of processor and renderer; `version` on a window is the current one, inline. */
 export type Code = { name: string; processor: string; renderer: string };

@@ -1,0 +1,96 @@
+.head { display: grid; align-content: start; gap: var(--space-group); }
+.head h2 {
+  max-width: 24em;
+  font: var(--display);
+  font-size: var(--section-size);
+  line-height: var(--leading-display);
+  letter-spacing: var(--display-tracking);
+  text-wrap: balance;
+}
+.eyebrow { color: var(--accent-ink); font: var(--label); letter-spacing: var(--label-tracking); }
+.lede { max-width: 38rem; color: var(--text-secondary); font: var(--body); font-size: var(--text-lg); line-height: var(--leading-read); letter-spacing: var(--body-tracking); text-wrap: pretty; }
+.centered { justify-items: center; margin-inline: auto; text-align: center; }
+
+.more {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  padding-block: var(--space-tight);
+  color: var(--foreground);
+  font: var(--label);
+  letter-spacing: var(--label-tracking);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: .3em;
+  transition: text-decoration-color var(--duration-fast) var(--ease-standard);
+}
+.more svg { color: var(--accent-ink); transition: translate var(--duration-standard) var(--ease-standard); }
+.more:hover { text-decoration-color: currentColor; }
+.more:hover svg { translate: var(--space-hair) 0; }
+
+.frame {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-overlay);
+  background: var(--surface);
+  box-shadow: var(--shadow-showcase-lg);
+  color: var(--foreground);
+  overflow: hidden;
+}
+.chrome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-group);
+  min-height: var(--control-height-lg);
+  padding-inline: var(--space-inset);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font: var(--caption);
+  letter-spacing: var(--caption-tracking);
+}
+
+.panel {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-overlay);
+  background: var(--canvas);
+  box-shadow: var(--shadow-showcase-lg);
+  color: var(--foreground);
+  overflow: hidden;
+}
+.panel .chrome { background: var(--surface); }
+.panel pre { padding: var(--space-block); overflow-x: auto; --focus-outline-offset: -3px; }
+.code { font-size: .8125em; line-height: 1.65; letter-spacing: 0; white-space: pre; tab-size: 2; }
+
+.doors { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-block: 1px solid var(--border); background: var(--background); }
+.doors a {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: var(--space-tight);
+  padding: var(--space-page) var(--space-stage) var(--space-page) var(--gutter);
+  color: var(--foreground);
+  text-decoration: none;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+  --focus-outline-offset: -3px;
+}
+.doors a:first-child { padding-left: max(var(--gutter), 50vw - var(--page-max) / 2); }
+.doors a:last-child { padding-right: max(var(--space-stage), 50vw - var(--page-max) / 2); }
+.doors a:last-child svg { right: max(var(--space-block), 50vw - var(--page-max) / 2); }
+.doors a + a { border-left: 1px solid var(--border); }
+.doors strong { font: var(--h2); letter-spacing: var(--h2-tracking); }
+.doors span { color: var(--text-secondary); font: var(--small); line-height: var(--leading-read); text-wrap: pretty; }
+.doors svg { position: absolute; top: var(--space-page); right: var(--space-block); color: var(--accent-ink); transition: translate var(--duration-standard) var(--ease-standard); }
+.doors a:hover { background: var(--surface-muted); }
+.doors a:hover svg { translate: var(--space-tight) 0; }
+
+@media (width < 48rem) {
+  .doors { grid-template-columns: minmax(0, 1fr); }
+  .doors a, .doors a:is(:first-child, :last-child) { padding: var(--space-block) var(--space-stage) var(--space-block) var(--gutter); }
+  .doors a + a { border-top: 1px solid var(--border); border-left: 0; }
+  .panel pre { padding: var(--space-inset); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .more svg, .doors svg, .doors a { transition: none; }
+}

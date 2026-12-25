@@ -6,6 +6,15 @@ Publisher: `si:tos`; Silicon Apps ID: `spacestation`.
 
 The frontend is Next.js (React, TypeScript) built from Silicon UI components, hosted on Vercel. The backend is a native Rust executable on a private EC2 instance with PostgreSQL and Redis. ClickHouse runs on a second private EC2 instance. The stack is `space-station-production` in `us-east-1`.
 
+## Next release — not deployed
+
+What this branch holds beyond 0.5.1, for the release notes: Rust shared/client/CLI 0.6.0, browser package 0.2.0, Space Window runtime 0.2.1, and the server that goes with them.
+
+- Order: server first, then the packages. An older server accepts the new batches and drops their descriptions; an older client works with the new server unchanged.
+- The Rust and browser packages describe where a record came from again, now for the application that uses them and in its own records only. This replaces the retired browser SDK 0.1 and the "automatic host/resource metadata" removed in 0.5.1. Space Station itself still reports nothing.
+- Migration 0012 and the new layout of the records table apply themselves at start. Stop the old binary first: it keeps writing the old staging format.
+- `spacestation` exits with 3 when sign-in is needed and 4 when the server cannot be reached; both were 1.
+
 ## Telemetry removal — 0.5.1
 
 The 0.5.1 release removes CLI/backend reporting, the browser collector endpoint, and automatic host/resource metadata. Browser SDK 0.1.2 is an inert compatibility release. Explicit application records retain their payload plus routing and deduplication metadata. Production setup removes CloudWatch forwarders and backup metrics and disables ClickHouse crash reporting; infrastructure disables optional WAF/EC2 telemetry. Daily backups and local diagnostic logs remain.

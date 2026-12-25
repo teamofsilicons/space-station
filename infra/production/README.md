@@ -6,7 +6,10 @@ API: https://backend.spacestation.teamofsilicons.com (Rust executable under syst
 The `space-station-production` CloudFormation stack is in AWS `us-east-1`.
 The API host (`t4g.large`, 64 GB encrypted gp3) also runs PostgreSQL 16 and Redis 7.
 A separate `t4g.large` with 128 GB encrypted gp3 runs ClickHouse 26.8 LTS.
-There are no containers or virtualized application runtimes. Both EC2 instances are private,
+Both ran as `t4g.small` (2 vCPU, 2 GB) when last looked at, on 2026-12-25, while the template says
+`t4g.large`: applying the stack as it stands would change them. The backend and its ClickHouse
+settings are made to fit the smaller size. There are no containers or virtualized application
+runtimes. Both EC2 instances are private,
 managed through SSM, and require IMDSv2. Only the dedicated HTTPS load balancer can reach the
 API, and only the API security group can reach ClickHouse. PostgreSQL and Redis bind locally.
 Docker Compose in `infra/local/` supplies local development dependencies

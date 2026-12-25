@@ -4,8 +4,8 @@
 //! `plan` parses and validates (one SELECT; an allowlist of FROM items; CTE names scoped the
 //! way ClickHouse resolves them; no `SETTINGS`, `FORMAT` or `INTO`; identifiers in `IN (…)`
 //! must be columns), `Plan::render` rewrites every table reference to the bounded mirage
-//! subquery, and `trigger_plan` / `trigger_sql` build the `SELECT 1 … LIMIT 1` probe run after
-//! each flush. The rewrite is the mirage; the `ss_query` profile and row policy are the
+//! subquery, which reads only the `record` and `metadata` paths the query names, and
+//! `trigger_plan` / `trigger_sql` build the `SELECT 1 … LIMIT 1` probe run after each flush. The rewrite is the mirage; the `ss_query` profile and row policy are the
 //! boundary. See docs/ARCHITECTURE.md, "The mirage".
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,8 +14,9 @@ use std::ops::ControlFlow::{self, Break, Continue};
 
 use space_station_shared::secrets::valid_table_id;
 use sqlparser::ast::{
-    ArrayElemTypeDef, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinOperator, ObjectName,
-    ObjectNamePart, Query, Select, SetExpr, Statement, TableAlias, TableFactor, VisitMut, VisitorMut, With,
+    ArrayElemTypeDef, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint,
+    JoinOperator, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
+    VisitMut, VisitorMut, With,
 };
 use sqlparser::dialect::ClickHouseDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -106,12 +107,14 @@ pub struct Bounds {
 pub struct Plan {
     query: Query,
     tables: BTreeSet<String>,
+    /// What the mirage exports of the JSON columns: see `Reads::columns`.
+    json: String,
 }
 
 impl Plan {
     fn new(mut query: Query, visible: &dyn Fn(&str) -> bool) -> Result<Self, GuardError> {
-        let tables = Guard::run(&mut query, visible, None)?;
-        Ok(Self { query, tables })
+        let (tables, reads) = Guard::run(&mut query, visible, None)?;
+        Ok(Self { query, tables, json: reads.columns() })
     }
 
     /// Every account table referenced (CTE names excluded); the caller fetches their watermarks.
@@ -129,7 +132,7 @@ impl Plan {
     /// `render` without the FORMAT: the query alone, for a caller that wraps it (`DESCRIBE (…)`).
     pub fn sql(&self, org: &str, bounds: &BTreeMap<String, Bounds>) -> String {
         let mut query = self.query.clone();
-        Guard::run(&mut query, &|t| self.tables.contains(t), Some(Mirage { org, bounds }))
+        Guard::run(&mut query, &|t| self.tables.contains(t), Some(Mirage { org, bounds, json: &self.json }))
             .expect("plan() accepted this query under the same rules");
         query.to_string()
     }
@@ -194,6 +197,7 @@ pub fn valid_org(id: &str) -> bool {
 struct Mirage<'a> {
     org: &'a str,
     bounds: &'a BTreeMap<String, Bounds>,
+    json: &'a str,
 }
 
 /// The one physical relation every mirage reads. An account may own a table with this id — nothing
@@ -202,7 +206,7 @@ struct Mirage<'a> {
 pub const PHYSICAL: &str = "records";
 
 impl Mirage<'_> {
-    /// `(SELECT cursor, record_id, event_ts_ms, registered_ts_ms, metadata, record FROM
+    /// `(SELECT cursor, record_id, event_ts_ms, registered_ts_ms[, metadata…][, record…] FROM
     /// space_station.records WHERE org_id = '…' AND table_id = '…' [AND cursor > from]
     /// [AND cursor <= to]) AS alias`, the alias being the user's or the table id.
     fn factor(&self, table: &str, alias: Option<TableAlias>) -> TableFactor {
@@ -211,8 +215,9 @@ impl Mirage<'_> {
         let from = from.map(|c| format!(" AND cursor > {c}")).unwrap_or_default();
         let to = to.map(|c| format!(" AND cursor <= {c}")).unwrap_or_default();
         let sql = format!(
-            "SELECT cursor, record_id, event_ts_ms, registered_ts_ms, metadata, record \
-             FROM space_station.{PHYSICAL} WHERE org_id = '{org}' AND table_id = '{table}'{from}{to}"
+            "SELECT cursor, record_id, event_ts_ms, registered_ts_ms{} \
+             FROM space_station.{PHYSICAL} WHERE org_id = '{org}' AND table_id = '{table}'{from}{to}",
+            self.json
         );
         let subquery = Parser::new(&DIALECT)
             .try_with_sql(&sql)
@@ -230,6 +235,135 @@ impl Mirage<'_> {
             alias: Some(TableAlias { explicit: true, ..alias }),
             sample: None,
         }
+    }
+}
+
+/// The JSON columns, in the order `*` returns them.
+const JSON: [&str; 2] = ["metadata", "record"];
+
+/// What a query reads of the JSON columns. ClickHouse reads one handed through a subquery whole,
+/// every path of every row, so the mirage hands over only the paths the query names, each under
+/// the name the query already uses for it. Anything that may see more than plain paths — a bare
+/// `record`, `*`, `record.tags[1]`, one path inside another — gets the whole column.
+#[derive(Default)]
+struct Reads {
+    whole: BTreeSet<&'static str>,
+    paths: BTreeMap<&'static str, BTreeSet<Vec<String>>>,
+}
+
+impl Reads {
+    /// Both columns whole, if `yes`.
+    fn all_if(&mut self, yes: bool) {
+        if yes {
+            self.whole.extend(JSON);
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Identifier(id) => self.name(std::slice::from_ref(id)),
+            Expr::CompoundIdentifier(parts) => self.name(parts),
+            Expr::Wildcard(_) | Expr::QualifiedWildcard(..) => self.all_if(true),
+            Expr::Function(f) => {
+                let name = f.name.to_string().to_lowercase();
+                let args = match &f.args {
+                    FunctionArguments::List(list) => list.args.as_slice(),
+                    _ => &[],
+                };
+                let star = |a: &FunctionArg| {
+                    matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_)))
+                };
+                self.all_if(name == "columns" || (name != "count" && args.iter().any(star)));
+            }
+            _ => {}
+        }
+    }
+
+    /// `record.a.b` or `alias.record.a.b`; a quoted `` `record.a` `` is not taken apart.
+    fn name(&mut self, parts: &[Ident]) {
+        let plain = |p: &Ident| p.value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !p.value.is_empty();
+        self.all_if(parts.iter().any(|p| p.value.contains('.') && json_name(&p.value)));
+        let column = |p: &Ident| JSON.into_iter().find(|c| *c == p.value);
+        if let Some((at, column)) = parts.iter().take(2).enumerate().find_map(|(at, p)| Some((at, column(p)?))) {
+            match &parts[at + 1..] {
+                path if !path.is_empty() && path.iter().all(plain) => {
+                    self.paths.entry(column).or_default().insert(path.iter().map(|p| p.value.clone()).collect());
+                }
+                _ => drop(self.whole.insert(column)),
+            }
+        }
+    }
+
+    /// The FROM side: a relation called like a JSON column, renamed columns, `USING (record)`, a
+    /// natural join and an ARRAY JOIN over one all name columns without an expression to see.
+    fn from(&mut self, select: &Select) {
+        for (factor, join) in select.from.iter().flat_map(|t| {
+            std::iter::once((&t.relation, None)).chain(t.joins.iter().map(|j| (&j.relation, Some(&j.join_operator))))
+        }) {
+            let alias = match factor {
+                TableFactor::Table { alias, name, .. } => {
+                    self.all_if(names_json(name));
+                    alias
+                }
+                TableFactor::Derived { alias, .. } => alias,
+                _ => &None,
+            };
+            self.all_if(alias.as_ref().is_some_and(|a| json_name(&a.name.value) || !a.columns.is_empty()));
+            self.all_if(match join.and_then(constraint) {
+                Some(JoinConstraint::Using(names)) => names.iter().any(names_json),
+                Some(JoinConstraint::Natural) => true,
+                _ => false,
+            });
+        }
+        let star = |item: &SelectItem| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..));
+        self.all_if(select.projection.iter().any(star));
+    }
+
+    /// For each column `, record`, or ``, record.`a`.`b` AS `record.a.b`, …``, or nothing.
+    fn columns(&self) -> String {
+        let mut out = String::new();
+        for column in JSON {
+            let paths = self.paths.get(column).into_iter().flatten();
+            // Sorted, so whatever a path is the start of comes right after it.
+            let nested = paths.clone().zip(paths.clone().skip(1)).any(|(a, b)| b.starts_with(a));
+            if nested || self.whole.contains(column) {
+                out += &format!(", {column}");
+            } else {
+                out.extend(paths.map(|p| format!(", {column}.`{}` AS `{column}.{}`", p.join("`.`"), p.join("."))));
+            }
+        }
+        out
+    }
+}
+
+/// A JSON column's name, or a quoted `` `record.a` ``.
+fn json_name(name: &str) -> bool {
+    JSON.contains(&name.split('.').next().unwrap_or(name))
+}
+
+fn names_json(name: &ObjectName) -> bool {
+    name.0.iter().filter_map(ObjectNamePart::as_ident).any(|i| json_name(&i.value))
+}
+
+fn constraint(join: &JoinOperator) -> Option<&JoinConstraint> {
+    match join {
+        JoinOperator::Join(c)
+        | JoinOperator::Inner(c)
+        | JoinOperator::Left(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::Right(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c)
+        | JoinOperator::CrossJoin(c)
+        | JoinOperator::Semi(c)
+        | JoinOperator::LeftSemi(c)
+        | JoinOperator::RightSemi(c)
+        | JoinOperator::Anti(c)
+        | JoinOperator::LeftAnti(c)
+        | JoinOperator::RightAnti(c)
+        | JoinOperator::StraightJoin(c)
+        | JoinOperator::AsOf { constraint: c, .. } => Some(c),
+        _ => None,
     }
 }
 
@@ -252,18 +386,20 @@ struct Guard<'a> {
     mirage: Option<Mirage<'a>>,
     scope: Vec<Scope>,
     tables: BTreeSet<String>,
+    reads: Reads,
 }
 
 impl<'a> Guard<'a> {
-    /// Validate `query` (rewriting its tables when `mirage` is given); the account tables it reads.
+    /// Validate `query` (rewriting its tables when `mirage` is given); the account tables it reads
+    /// and what it reads of their records.
     fn run(
         query: &mut Query,
         visible: &'a dyn Fn(&str) -> bool,
         mirage: Option<Mirage<'a>>,
-    ) -> Result<BTreeSet<String>, GuardError> {
-        let mut guard = Guard { visible, mirage, scope: Vec::new(), tables: BTreeSet::new() };
+    ) -> Result<(BTreeSet<String>, Reads), GuardError> {
+        let mut guard = Guard { visible, mirage, scope: Vec::new(), tables: BTreeSet::new(), reads: Reads::default() };
         match query.visit(&mut guard) {
-            Continue(()) => Ok(guard.tables),
+            Continue(()) => Ok((guard.tables, guard.reads)),
             Break(e) => Err(e),
         }
     }
@@ -279,9 +415,7 @@ impl<'a> Guard<'a> {
 
     /// May `root` start a column reference? A FROM name, a CTE, or the JSON columns themselves.
     fn is_column_root(&self, root: &str) -> bool {
-        matches!(root, "record" | "metadata")
-            || self.is_cte(root)
-            || self.scope.iter().any(|s| s.names.iter().any(|n| n == root))
+        JSON.contains(&root) || self.is_cte(root) || self.scope.iter().any(|s| s.names.iter().any(|n| n == root))
     }
 
     /// The FROM allowlist. A bare single-part name is a CTE in scope (left alone) or a visible
@@ -357,7 +491,8 @@ impl VisitorMut for Guard<'_> {
             return Break(GuardError::NotAQuery);
         }
         let mut with = query.with.take();
-        let ctes = with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.clone()).collect();
+        let ctes: Vec<String> = with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.clone()).collect();
+        self.reads.all_if(ctes.iter().any(|name| json_name(name)));
         self.scope.push(Scope { ctes, ..Scope::default() });
         if let Some(w) = &mut with {
             for cte in &mut w.cte_tables {
@@ -389,6 +524,7 @@ impl VisitorMut for Guard<'_> {
         if select.prewhere.is_some() {
             return Break(GuardError::Forbidden("PREWHERE".into()));
         }
+        self.reads.from(select);
         let factors =
             select.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
         let names = factors.filter_map(|factor| match factor {
@@ -427,6 +563,7 @@ impl VisitorMut for Guard<'_> {
     /// Casts keep ClickHouse's type spelling; an identifier in `IN (…)` (or the `in()` family)
     /// must be a column, since ClickHouse would otherwise read it as a table.
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<GuardError> {
+        self.reads.expr(expr);
         let sets: Vec<&Expr> = match expr {
             Expr::Cast { data_type, .. } => {
                 clickhouse_type(data_type);
@@ -502,4 +639,76 @@ fn clickhouse_type(data_type: &mut DataType) {
         _ => return,
     };
     *data_type = DataType::Custom(ObjectName::from(vec![Ident::new(name)]), Vec::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the mirage exports of the JSON columns for `sql`, asked over tables `t` and `u`.
+    fn reads(sql: &str) -> String {
+        plan(sql, &|t| matches!(t, "t" | "u" | "record")).unwrap_or_else(|e| panic!("{sql}: {e}")).json
+    }
+
+    #[test]
+    fn a_query_reads_only_the_record_paths_it_names() {
+        for (sql, columns) in [
+            ("SELECT count(*), max(cursor) FROM t", ""),
+            (
+                "SELECT metadata.os.name, avg(record.ms) FROM t GROUP BY 1",
+                ", metadata.`os`.`name` AS `metadata.os.name`, record.`ms` AS `record.ms`",
+            ),
+            ("SELECT record.metadata.x, metadata FROM t", ", metadata, record.`metadata`.`x` AS `record.metadata.x`"),
+            ("SELECT record.event FROM t", ", record.`event` AS `record.event`"),
+            ("SELECT x.record.a.b::String AS b FROM t AS x GROUP BY b", ", record.`a`.`b` AS `record.a.b`"),
+            (
+                "WITH e AS (SELECT record.b AS b FROM t WHERE record.a = 1) SELECT b FROM e",
+                ", record.`a` AS `record.a`, record.`b` AS `record.b`",
+            ),
+            (
+                "SELECT count() FROM t JOIN u ON t.record.id = u.record.id WHERE t.record.ok",
+                ", record.`id` AS `record.id`, record.`ok` AS `record.ok`",
+            ),
+        ] {
+            assert_eq!(reads(sql), columns, "{sql}");
+        }
+    }
+
+    #[test]
+    fn anything_else_reads_whole_columns() {
+        let (both, record) = (", metadata, record", ", record");
+        for (sql, columns) in [
+            ("SELECT * FROM t", both),
+            ("SELECT t.* FROM t", both),
+            ("SELECT record FROM t", record),
+            ("SELECT record.a FROM t WHERE toString(record) != ''", record),
+            ("SELECT x FROM (SELECT record AS x FROM t)", record),
+            ("SELECT record.a, record.a.b FROM t", record),
+            ("SELECT record.tags[1] FROM t", record),
+            ("SELECT tag FROM t ARRAY JOIN record.tags AS tag", both),
+            ("SELECT record.a FROM t JOIN u USING (record)", both),
+            ("SELECT record.cursor FROM t AS record", both),
+            ("SELECT record.cursor FROM record", both),
+            ("SELECT `record.a` FROM t", both),
+            ("SELECT record.`a.b` FROM t", record),
+            ("SELECT tuple(*) FROM t", both),
+            ("SELECT COLUMNS('rec') FROM t", both),
+            ("SELECT x.metadata.a FROM t AS x WHERE toString(x.metadata) != ''", ", metadata"),
+        ] {
+            assert_eq!(reads(sql), columns, "{sql}");
+        }
+    }
+
+    #[test]
+    fn rendering_keeps_the_boundary() {
+        let bounds = BTreeMap::from([("t".to_owned(), Bounds { from: Some(3), to: Some(9) })]);
+        let sql = plan("SELECT record.a FROM t", &|t| t == "t").unwrap().render("acme", &bounds);
+        assert_eq!(
+            sql,
+            "SELECT record.a FROM (SELECT cursor, record_id, event_ts_ms, registered_ts_ms, \
+             record.`a` AS `record.a` FROM space_station.records WHERE org_id = 'acme' AND table_id = 't' \
+             AND cursor > 3 AND cursor <= 9) AS t FORMAT JSONEachRow"
+        );
+        assert!(plan("SELECT 1 FROM space_station.records", &|_| true).is_err());
+    }
 }

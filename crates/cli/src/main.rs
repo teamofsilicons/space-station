@@ -13,11 +13,12 @@ mod store;
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::{env, fs, process};
+use std::time::Duration;
+use std::{env, fs, process, thread};
 
 use clap::{Parser, Subcommand};
 use serde_json::Value;
-use space_station::{Auth, Def, Error, Key, Space, SpaceClient, WindowOutput, daemon};
+use space_station::{Auth, Def, Error, Key, Monitor, Space, SpaceClient, WindowOutput, daemon};
 
 use out::Col;
 use store::Stored;
@@ -45,15 +46,25 @@ const REPOSITORY: &str = "https://github.com/teamofsilicons/space-station";
 const DOCS: &str = "https://spacestation.teamofsilicons.com/docs/cli";
 const CRATE: &str = "https://crates.io/crates/space-station";
 
+const START: &str = "\
+Start here:
+  spacestation login                                sign in through the browser
+  spacestation tables create orders > orders.key    a table, and the key that writes to it
+  spacestation record --table-key \"$(cat orders.key)\" '{\"amount\": 12.5}'
+  spacestation query \"SELECT count() FROM orders\"
+
+Exit codes: 0 done, 1 refused or failed, 2 wrong usage, 3 sign in first, 4 not reachable, try again.
+Docs: https://spacestation.teamofsilicons.com/docs/cli";
+
 /// The globals that also come from the environment are read by hand, not through clap's `env`:
 /// clap counts a value it took from a variable as given and then draws it into every usage line
 /// as if it were required (`windows run --profile <PROFILE> <ID>`), where `[OPTIONS]` is the truth.
 #[derive(Parser)]
-#[command(name = "spacestation", version, about = "Space Station from the terminal: all of the space-station crate")]
+#[command(name = "spacestation", version, about = "Space Station from the terminal", after_help = START)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
-    /// Independent account profile (or $SPACE_STATION_PROFILE).
+    /// Act as another saved account (else $SPACE_STATION_PROFILE)
     #[arg(long, global = true)]
     profile: Option<String>,
     /// Print the JSON of a list instead of columns
@@ -69,9 +80,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Sign in through Silicon Accounts, either with a short-lived token or through the browser.
+    /// Sign in through the browser, or with a short-lived token
     Login {
-        /// The short-lived token minted by `silicon-accounts login --app spacestation -q`; `-` reads it from stdin.
+        /// The short-lived token minted by `silicon-accounts login --app spacestation -q`; `-` reads it from stdin
         token: Option<String>,
         /// Read a short-lived token from stdin
         #[arg(long, conflicts_with = "token")]
@@ -79,7 +90,7 @@ enum Cmd {
         /// Print the link instead of opening it
         #[arg(long)]
         no_browser: bool,
-        /// Report authentication state; `login status` is normalized to this flag before parsing.
+        /// Say whether somebody is signed in, and who; the same as `login status`
         #[arg(long)]
         status: bool,
     },
@@ -93,7 +104,7 @@ enum Cmd {
     Logout,
     /// The signed-in account: immutable UUID, public id, and carbon/silicon kind
     Whoami,
-    /// Tables: ls, get, create, rotate, rm, overview
+    /// Tables: ls, get, create, rotate, rm, retire, restore, overview
     #[command(subcommand)]
     Tables(Tables),
     /// Space windows: ls, get, code, create, edit, rm, versions, publish, run, json, tool, open
@@ -115,7 +126,10 @@ enum Cmd {
     #[command(subcommand)]
     Token(Token),
     /// Run a read-only SQL query over the account's tables
-    Query { sql: String },
+    Query {
+        /// One SELECT, like 'SELECT count() FROM orders'; `-` reads it from stdin
+        sql: String,
+    },
     /// Send one JSON record with a table key; DATA defaults to stdin
     Record {
         /// The JSON object, or `-` to read it from stdin
@@ -124,6 +138,15 @@ enum Cmd {
         /// The table key; else $SPACE_STATION_TABLE_KEY
         #[arg(long)]
         table_key: Option<String>,
+    },
+    /// Watch this machine: record its cpu, memory, disks, network and top processes until stopped
+    Monitor {
+        /// The key of the table to record into; else $SPACE_STATION_TABLE_KEY
+        #[arg(long, visible_alias = "key")]
+        table_key: Option<String>,
+        /// How often, like 10s, 1m or 1h
+        #[arg(long, default_value = "10s", value_parser = every)]
+        every: Duration,
     },
     /// What went wrong server-side for this account
     Errors,
@@ -141,7 +164,7 @@ enum Cmd {
         #[arg(long, alias = "pr")]
         pr_ref: Option<String>,
     },
-    /// The ingest daemon: run (the default), status
+    /// The ingest daemon: run (the default), status, retry
     Daemon {
         #[command(subcommand)]
         cmd: Option<Daemon>,
@@ -265,6 +288,7 @@ enum Keys {
     Ls,
     /// Create an api key and print it once
     Create {
+        /// What it may touch: tables, notifications, or both with a comma between
         #[arg(long, value_delimiter = ',', required = true)]
         scopes: Vec<String>,
     },
@@ -284,8 +308,14 @@ enum Token {
 enum Daemon {
     /// Run the ingest daemon in the foreground
     Run,
-    /// Whether one is listening on this machine, where, and how much it still owes the server
+    /// Whether one is listening on this machine, where, how many records wait and how many were refused
     Status,
+    /// Queue the records the server refused again
+    Retry {
+        /// Only those of this key's table, and under this key: for a table whose key was rotated
+        #[arg(long)]
+        table_key: Option<String>,
+    },
 }
 
 /// Which credential a run acts with, for what a 401 means afterwards.
@@ -310,9 +340,15 @@ fn main() {
     cli.api_key = setting(cli.api_key, "SPACE_STATION_API_KEY");
     cli.access_token = setting(cli.access_token, "SPACE_STATION_ACCESS_TOKEN");
     let acting = match (&cli.cmd, &cli.api_key, &cli.access_token) {
-        (Cmd::Login { .. } | Cmd::Auth { .. } | Cmd::Logout | Cmd::Daemon { .. } | Cmd::Record { .. }, ..) => {
-            Acting::Nobody
-        }
+        (
+            Cmd::Login { .. }
+            | Cmd::Auth { .. }
+            | Cmd::Logout
+            | Cmd::Daemon { .. }
+            | Cmd::Record { .. }
+            | Cmd::Monitor { .. },
+            ..,
+        ) => Acting::Nobody,
         (_, Some(_), _) => Acting::ApiKey,
         (_, None, Some(_)) => Acting::AccessToken,
         (_, None, None) => Acting::Stored,
@@ -323,7 +359,7 @@ fn main() {
     let result = auth_home.as_ref().map_err(|e| Error::Local(e.to_string())).and_then(|_| run(cli, &home));
     if let Err(e) = result {
         let refused = match (acting, &e) {
-            (Acting::Stored, ref error)
+            (Acting::Stored, error)
                 if session_ended(error)
                     && prior_auth.as_ref().is_some_and(|seen| {
                         auth_home.as_ref().is_ok_and(|home| store::forget(home, Some(seen)).is_ok())
@@ -337,8 +373,21 @@ fn main() {
             _ => out::SIGN_IN,
         };
         eprintln!("{}", out::fail(&e, refused));
-        process::exit(1);
+        process::exit(out::exit_code(&e));
     }
+}
+
+/// `10s`, `1m`, `1h`, or plain seconds.
+fn every(text: &str) -> Result<Duration, String> {
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
+    let seconds = match unit {
+        "" | "s" => Some(1),
+        "m" => Some(60),
+        "h" => Some(3600),
+        _ => None,
+    };
+    let every = seconds.and_then(|unit: u64| number.parse::<u64>().ok()?.checked_mul(unit)).filter(|s| *s > 0);
+    every.map(Duration::from_secs).ok_or_else(|| "expected something like 10s, 1m or 1h".into())
 }
 
 /// A flag, else its variable; a blank from either is absent — `set -a; . ./.env` exports
@@ -452,9 +501,11 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
                 return signed_in(&auth_home, &url, space_station::exchange(&url, &slt)?);
             }
             let auth = space_station::login(&url, |link| {
-                if no_browser || !out::open(link) {
-                    eprintln!("open this to sign in:\n{link}")
-                }
+                let opened = !no_browser && out::open(link);
+                eprintln!(
+                    "{}\n{link}",
+                    if opened { "waiting for the browser; if none opened:" } else { "open this to sign in:" }
+                )
             })?;
             signed_in(&auth_home, &url, auth)?
         }
@@ -469,7 +520,10 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
             signed_in(&auth_home, &url, space_station::exchange(&url, &slt)?)?
         }
         Cmd::Logout => {
-            let stored = store::load(&auth_home)?;
+            let Ok(stored) = store::load(&auth_home) else {
+                eprintln!("nobody is signed in");
+                return Ok(());
+            };
             let ended = Space::new(&url, stored.auth.clone())?.logout();
             store::forget(&auth_home, Some(&stored))?;
             match ended {
@@ -504,7 +558,7 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
             } else {
                 space()?.tables()?
             };
-            out::rows(&tables, TABLES, as_json)?
+            out::rows(&tables, TABLES, as_json, "spacestation tables create <ID>")?
         }
         Cmd::Tables(Tables::Get { id }) => out::json(&space()?.table(&id)?)?,
         Cmd::Tables(Tables::Create { id }) => once("table key", &space()?.create_table(&id)?),
@@ -526,7 +580,9 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
         }
         Cmd::Tables(Tables::Overview { window }) => out::json(&space()?.overview(&window)?)?,
 
-        Cmd::Windows(Windows::Ls) => out::rows(&out::summary(&space()?.windows()?)?, WINDOWS, as_json)?,
+        Cmd::Windows(Windows::Ls) => {
+            out::rows(&out::summary(&space()?.windows()?)?, WINDOWS, as_json, "spacestation windows create <NAME>")?
+        }
         Cmd::Windows(Windows::Get { id }) => {
             let space = space()?;
             out::json(&out::summary(&space.window(&id)?)?)?;
@@ -564,7 +620,7 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
             space.window(&id)?;
             page(&space, &id);
             space.run_window(&id, &home.join("runtime"), |line| match line {
-                WindowOutput::Json(line) => println!("{line}"),
+                WindowOutput::Json(line) => out::text(&format!("{line}\n")),
                 WindowOutput::Diagnostic(line) => eprintln!("{line}"),
             })?
         }
@@ -578,13 +634,16 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
         }
         Cmd::Windows(Windows::Open { id }) => {
             let link = space()?.window_url(&id)?;
-            println!("{link}");
+            out::text(&format!("{link}\n"));
             if !out::open(&link) {
                 eprintln!("there is no browser here to open it with")
             }
         }
 
-        Cmd::Notifications(Notifications::Ls) => out::rows(&space()?.notifications()?, NOTIFICATIONS, as_json)?,
+        Cmd::Notifications(Notifications::Ls) => {
+            let first = "spacestation notifications create <FILE>";
+            out::rows(&space()?.notifications()?, NOTIFICATIONS, as_json, first)?
+        }
         Cmd::Notifications(Notifications::Get { id }) => out::json(&space()?.notification(&id)?)?,
         Cmd::Notifications(Notifications::Create { file }) => {
             let space = space()?;
@@ -609,7 +668,9 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
         Cmd::Notifications(Notifications::Unsubscribe { id }) => out::json(&space()?.unsubscribe(&id)?)?,
         Cmd::Notifications(Notifications::Test { id }) => out::json(&space()?.test_notification(&id)?)?,
 
-        Cmd::Webhooks(Webhooks::Ls) => out::rows(&space()?.webhooks()?, WEBHOOKS, as_json)?,
+        Cmd::Webhooks(Webhooks::Ls) => {
+            out::rows(&space()?.webhooks()?, WEBHOOKS, as_json, "spacestation webhooks create <URL>")?
+        }
         Cmd::Webhooks(Webhooks::Create { url }) => once("webhook signing secret", &space()?.create_webhook(&url)?),
         Cmd::Webhooks(Webhooks::Rm { id }) => {
             space()?.delete_webhook(&id)?;
@@ -623,7 +684,9 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
             eprintln!("this silicon's delivery webhook is gone")
         }
 
-        Cmd::Keys(Keys::Ls) => out::rows(&space()?.api_keys()?, KEYS, as_json)?,
+        Cmd::Keys(Keys::Ls) => {
+            out::rows(&space()?.api_keys()?, KEYS, as_json, "spacestation keys create --scopes tables")?
+        }
         Cmd::Keys(Keys::Create { scopes }) => once("api key", &space()?.create_api_key(&refs(&scopes))?),
         Cmd::Keys(Keys::Rm { id }) => {
             space()?.delete_api_key(&id)?;
@@ -640,40 +703,54 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
             out::secret("the new access token; the old one is already dead", &token.token)
         }
 
-        Cmd::Query { sql } => out::json(&space()?.query(&sql, &Default::default())?)?,
+        Cmd::Query { sql } => {
+            let sql = if sql == "-" { stdin()? } else { sql };
+            out::json(&space()?.query(&sql, &Default::default())?)?
+        }
         Cmd::Record { data, table_key } => {
-            let key = setting(table_key, "SPACE_STATION_TABLE_KEY").ok_or_else(|| {
-                Error::Local("a table key is required: --table-key or $SPACE_STATION_TABLE_KEY".into())
-            })?;
             let data = if data == "-" { stdin()? } else { data };
             let value = serde_json::from_str::<Value>(&data)
                 .map_err(|e| Error::Local(format!("record must be valid JSON: {e}")))?;
             let (errors, received) = std::sync::mpsc::channel();
-            let client = SpaceClient::builder(&key)
-                .url(&url)
-                .home(home)
-                .on_error(move |e| {
-                    let _ = errors.send(e);
-                })
-                .build()?;
+            let client = recorder(table_key, &url, home, move |e| {
+                let _ = errors.send(e);
+            })?;
             client.record(value);
-            let flushed = client.flush();
-            let mut connection_error = None;
+            let delivered = client.flush();
+            drop(client);
+            let mut why = None;
             for error in received.try_iter() {
                 match error {
-                    Error::Io(_) | Error::Ws(_) | Error::Transport(_) => connection_error = Some(error),
+                    Error::Ws(_) | Error::Transport(_) | Error::Io(_) => why = Some(error),
                     _ => return Err(error),
                 }
             }
-            if !flushed {
-                return Err(connection_error.unwrap_or_else(|| {
-                    Error::Transport(
-                    "delivery was not confirmed before the timeout; the daemon will retry records saved in its spool"
-                        .into(),
-                )
-                }));
+            let why = why.map(|e| e.to_string());
+            if !delivered {
+                return Err(Error::Transport(format!(
+                    "the server does not have the record yet ({}); it is saved, so do not send it again: \
+                     the next `spacestation record` or `spacestation daemon` on this machine delivers it",
+                    why.unwrap_or_else(|| "no answer in time".into())
+                )));
+            }
+            if let Some(why) = why {
+                eprintln!("note: {why}");
             }
             eprintln!("record delivered to the server or saved by the running daemon");
+        }
+        Cmd::Monitor { table_key, every } => {
+            let client = recorder(table_key, &url, home, |e| eprintln!("spacestation monitor: {e}"))?;
+            let mut monitor = Monitor::new();
+            eprintln!("recording this machine every {every:?}; Ctrl-C stops");
+            thread::sleep(Duration::from_secs(1));
+            client.record(monitor.read());
+            if client.flush() {
+                eprintln!("the first record is on its way");
+            }
+            loop {
+                thread::sleep(every);
+                client.record(monitor.read());
+            }
         }
         Cmd::Errors => out::json(&space()?.dev_errors()?)?,
         Cmd::Accounts => out::json(&serde_json::json!({
@@ -712,9 +789,26 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
         Cmd::Daemon { cmd } => match cmd.unwrap_or(Daemon::Run) {
             Daemon::Run => daemon::run(daemon::Config { home: home.to_path_buf(), url: url.clone() })?,
             Daemon::Status => out::json(&daemon::status(home)?)?,
+            Daemon::Retry { table_key } => {
+                let count = daemon::retry(home, table_key.as_deref())?;
+                eprintln!("{count} records queued again; a running daemon delivers them, or the next one to start");
+            }
         },
     }
     Ok(())
+}
+
+/// A client for the table of `key`, or of the environment's.
+fn recorder(
+    key: Option<String>,
+    url: &str,
+    home: &Path,
+    on_error: impl Fn(Error) + Send + Sync + 'static,
+) -> Result<SpaceClient, Error> {
+    let key = setting(key, "SPACE_STATION_TABLE_KEY")
+        .ok_or_else(|| Error::Local("a table key is required: --table-key or $SPACE_STATION_TABLE_KEY".into()))?;
+    let client = SpaceClient::builder(&key).url(url).home(home).on_error(on_error);
+    client.app("spacestation", env!("CARGO_PKG_VERSION")).build()
 }
 
 /// Persist sign-in immediately; a failed identity lookup must not discard the new session.

@@ -1,0 +1,106 @@
+/* A drawing office: graph paper, thin blue lines and a floor plan of one sealed station. */
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-stage);
+  padding: var(--space-stage) max(var(--gutter), 50% - var(--page-max) / 2) var(--space-screen);
+  border-bottom: 1px solid var(--earth-1);
+  background:
+    linear-gradient(var(--earth-1) 1px, transparent 0) 50% 0 / 100px 100px,
+    linear-gradient(90deg, var(--earth-1) 1px, transparent 0) 50% 0 / 100px 100px,
+    linear-gradient(color-mix(in oklab, var(--earth-1) 45%, transparent) 1px, transparent 0) 50% 0 / 20px 20px,
+    linear-gradient(90deg, color-mix(in oklab, var(--earth-1) 45%, transparent) 1px, transparent 0) 50% 0 / 20px 20px,
+    var(--surface);
+}
+.copy { display: grid; justify-items: start; gap: var(--space-block); }
+.copy h1 { font: var(--display); font-size: var(--hero-size); line-height: 1.04; letter-spacing: -.038em; text-wrap: balance; }
+.copy > p { max-width: 30em; color: var(--text-secondary); font: var(--body); font-size: var(--lede-size); line-height: var(--leading-read); letter-spacing: var(--body-tracking); text-wrap: pretty; }
+.actions { --primary: var(--accent); display: flex; flex-wrap: wrap; gap: var(--space-group); }
+
+.plan { --line: var(--earth-4); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); justify-items: center; max-width: 30rem; width: 100%; justify-self: end; color: var(--line); }
+.port { position: relative; display: grid; justify-items: center; gap: var(--space-hair); width: min(9.5rem, 100%); padding: var(--space-group) var(--space-tight); text-align: center; }
+.port strong { font: var(--label); font-weight: var(--weight-title); }
+.port span { color: var(--text-secondary); font: var(--hint); }
+.port svg { margin-block: var(--space-tight); }
+/* The hatch: a collar where the port meets the hull. */
+.port::after { position: absolute; width: 3.5rem; height: var(--space-group); border: 2px solid var(--line); background: var(--surface); content: ""; }
+.port[data-side="in"] { padding-bottom: var(--space-page); }
+.port[data-side="in"]::after { bottom: 0; border-bottom: 0; }
+.port[data-side="out"] { padding-top: var(--space-page); }
+.port[data-side="out"]::after { top: 0; border-top: 0; }
+
+.module {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: var(--space-inset);
+  width: 100%;
+  padding: var(--space-block);
+  border: 2px solid var(--line);
+  border-radius: calc(var(--radius-overlay) * 1.5);
+  outline: 1px solid var(--earth-2);
+  outline-offset: calc(var(--space-related) * -1);
+  background: var(--surface);
+}
+.module p { font: var(--h2); letter-spacing: var(--h2-tracking); text-align: center; }
+.module ul { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: var(--space-related); }
+.module li { padding: var(--space-group) var(--space-tight); border: 1px solid var(--earth-2); border-radius: var(--radius-control); background: var(--accent-subtle); font: var(--small); font-weight: var(--weight-medium); text-align: center; }
+.module ul:first-of-type li { font-family: var(--font-mono); }
+.other { grid-column: 1 / -1; width: 72%; margin-top: var(--space-block); padding: var(--space-inset); border: 2px dashed var(--earth-2); border-radius: var(--radius-overlay); background: var(--surface); color: var(--text-muted); font: var(--small); text-align: center; }
+
+.section { display: grid; gap: var(--space-stage); max-width: calc(var(--page-max) + 2 * var(--gutter)); margin-inline: auto; padding: calc(var(--space-screen) + var(--space-page)) var(--gutter); }
+
+.grants { width: 100%; border-collapse: collapse; text-align: start; }
+.grants thead th { padding: 0 0 var(--space-group); color: var(--text-muted); font: var(--label); text-align: center; }
+.grants thead th:first-child { text-align: start; }
+.grants th[scope="col"]:not(:first-child) { width: 13%; }
+.grants tbody tr { border-top: 1px solid var(--border); }
+.grants tbody tr:last-child { border-bottom: 1px solid var(--border); }
+.grants tbody th { padding-block: var(--space-inset); font: var(--h3); font-weight: var(--weight-title); text-align: start; }
+.grants tbody th span { display: block; max-width: 38em; margin-top: var(--space-hair); color: var(--text-secondary); font: var(--small); line-height: var(--leading-read); text-wrap: pretty; }
+.grants td { position: relative; color: var(--border-strong); text-align: center; }
+.grants td svg { display: inline-block; vertical-align: middle; }
+.grants td[data-yes] svg { box-sizing: content-box; padding: var(--space-tight); border-radius: var(--radius-control); background: var(--accent); color: var(--accent-foreground); }
+.grants td span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.after { margin-top: calc(var(--space-page) * -1); color: var(--text-muted); font: var(--small); }
+
+.checks { border-block: 1px solid var(--border-subtle); background: var(--canvas); }
+.inner { display: grid; gap: var(--space-stage); max-width: calc(var(--page-max) + 2 * var(--gutter)); margin-inline: auto; padding: calc(var(--space-screen) + var(--space-page)) var(--gutter); }
+.checks ol { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-page); counter-reset: check; }
+.checks li { display: grid; align-content: start; gap: var(--space-related); padding-top: var(--space-block); border-top: 2px solid var(--earth-4); counter-increment: check; }
+.checks li::before { margin-bottom: var(--space-page); color: var(--earth-4); font: var(--display); font-size: var(--text-4xl); line-height: 1; letter-spacing: var(--display-tracking); content: counter(check); }
+.checks h3 { font: var(--h2); letter-spacing: var(--h2-tracking); text-wrap: balance; }
+.checks li p { color: var(--text-secondary); line-height: var(--leading-read); text-wrap: pretty; }
+
+.duo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: var(--space-stage); }
+.told { display: grid; align-content: start; justify-items: start; gap: var(--space-inset); }
+.told > p { color: var(--text-secondary); line-height: var(--leading-read); text-wrap: pretty; }
+
+.agents { background: var(--earth-5); color: var(--color-white); }
+.agentsInner { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); align-items: end; gap: var(--space-stage); max-width: calc(var(--page-max) + 2 * var(--gutter)); margin-inline: auto; padding: calc(var(--space-screen) + var(--space-page)) var(--gutter); }
+.agents h2 { max-width: 11em; font: var(--display); font-size: var(--hero-size); line-height: 1.04; letter-spacing: -.038em; text-wrap: balance; }
+.agentsInner > div { display: grid; justify-items: start; gap: var(--space-inset); --foreground: var(--color-white); --accent-ink: var(--earth-1); --border-strong: var(--earth-2); }
+.agents p { color: var(--earth-1); font-size: var(--text-lg); line-height: var(--leading-read); text-wrap: pretty; }
+
+.answers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--space-page) + var(--space-related)) var(--space-stage); }
+.answers div { display: grid; align-content: start; gap: var(--space-related); }
+.answers dt { font: var(--h2); letter-spacing: var(--h2-tracking); }
+.answers dd { color: var(--text-secondary); line-height: var(--leading-read); text-wrap: pretty; }
+.answers a { color: var(--accent-ink); }
+
+@media (width < 60rem) {
+  .hero, .duo, .agentsInner { grid-template-columns: minmax(0, 1fr); }
+  .plan { justify-self: center; }
+  .agentsInner { gap: var(--space-page); }
+}
+@media (width < 44rem) {
+  .hero { gap: calc(var(--space-page) + var(--space-inset)); padding-block: var(--space-page) var(--space-stage); }
+  .section, .inner, .agentsInner { gap: calc(var(--space-page) + var(--space-inset)); padding-block: var(--space-screen); }
+  .module { padding: var(--space-block) var(--space-inset); }
+  .checks ol, .answers { grid-template-columns: minmax(0, 1fr); }
+  .checks li { grid-template-columns: var(--space-stage) minmax(0, 1fr); }
+  .checks li::before { grid-row: span 2; margin: 0; }
+  .grants thead th { font: var(--caption); }
+  .grants th[scope="col"]:not(:first-child) { width: 16%; }
+  .after { margin-top: calc(var(--space-inset) * -1); }
+}

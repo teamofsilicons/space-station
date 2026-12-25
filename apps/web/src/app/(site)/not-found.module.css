@@ -1,0 +1,19 @@
+/* Paper above, and the same Earth as the front page a long way down. */
+.lost {
+  display: grid;
+  align-content: start;
+  justify-items: center;
+  gap: var(--space-block);
+  --drop: 24rem;
+  min-height: calc(100svh - var(--nav-height));
+  padding: var(--space-screen) var(--gutter) var(--drop);
+  background: url("/site/earth-day.svg") 50% 100% / 1600px auto no-repeat var(--sky-day);
+  text-align: center;
+}
+.lost img { margin-bottom: var(--space-inset); image-rendering: pixelated; }
+.lost h1 { font: var(--display); font-size: var(--hero-size); line-height: 1.04; letter-spacing: -.038em; text-wrap: balance; }
+.lost p { max-width: 28em; color: var(--text-secondary); font-size: var(--lede-size); line-height: var(--leading-read); text-wrap: balance; }
+.actions { --primary: var(--accent); display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-group); }
+@media (width < 44rem) {
+  .lost { --drop: 18rem; padding-top: var(--space-stage); background-size: 800px auto; }
+}

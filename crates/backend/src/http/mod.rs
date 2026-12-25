@@ -17,13 +17,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Serialize;
 use serde_json::json;
+use serde_json::value::RawValue;
 use tokio::sync::watch;
+use tower_http::CompressionLevel;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::SizeAbove;
 
 use crate::accounts;
+use crate::cache::Cache;
 use crate::config::Config;
 use crate::sql::GuardError;
 use crate::store::{ChError, Lease, Store};
-use crate::{access, dev_errors, ingest, live, notifications, query, tables, tokens, triggers, webhooks, windows};
+use crate::{
+    access, activity, dev_errors, ingest, live, notifications, query, tables, tokens, triggers, webhooks, windows,
+};
 
 #[derive(Clone)]
 pub struct AppState(pub Arc<Inner>);
@@ -39,6 +46,9 @@ pub struct Inner {
     pub hub: live::Hub,
     pub keys: ingest::Keys,
     pub visible: access::Cache,
+    pub answers: Cache<Arc<RawValue>>,
+    pub activity: Cache<activity::Activity>,
+    pub totals: Cache<activity::Totals>,
 }
 
 impl Deref for AppState {
@@ -66,6 +76,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api)
         .fallback(async || ApiError::not_found("route"))
+        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(SizeAbove::new(1024)))
         .layer(middleware::from_fn(no_store))
         .with_state(state)
 }
@@ -78,7 +89,8 @@ async fn no_store(req: Request<axum::body::Body>, next: Next) -> Response {
 }
 
 /// Readiness checks the stores used by real requests. Failures reveal no connection details,
-/// and a stuck dependency cannot keep a proxy's health probe waiting indefinitely.
+/// and a stuck dependency cannot keep a proxy's health probe waiting indefinitely. Not ready is
+/// not down: while ClickHouse is away, records are still taken in and wait in Redis.
 async fn health(State(state): State<AppState>) -> Response {
     let check = async {
         let mut redis = state.store.redis.clone();
@@ -99,7 +111,7 @@ async fn health(State(state): State<AppState>) -> Response {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: String,
@@ -157,6 +169,7 @@ impl From<ChError> for ApiError {
         match e {
             ChError::Transport(e) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "clickhouse_unavailable", e),
             ChError::Http { message, .. } => Self::bad_request("query_failed", message),
+            ChError::Busy => Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string()),
         }
     }
 }

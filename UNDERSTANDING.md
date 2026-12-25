@@ -6,7 +6,7 @@ Silicon Accounts replaces the former identity system. Silicon Apps replaces the 
 
 ## Records
 
-`SpaceClient::record` is non-blocking. It stamps record and system metadata, sanitizes large strings and file-like values, and hands records to a durable machine-local daemon. One connection carries all table keys. Acknowledgements remove data from the spool only after the server accepts it; retries preserve unacknowledged records.
+`SpaceClient::record` never waits for the network. It sanitizes large strings and file-like values, describes the machine and process, and has the record on disk when it returns. One daemon per machine sends for every program and every table key on it. Acknowledgements remove data from the spool only after the server accepts it; retries preserve unacknowledged records. Each record carries a description of where it came from, so any table can be cut by version, machine, browser or country without the application sending it.
 
 The backend stages records in Redis, then flushes to ClickHouse every second or 16 MB. Each record has one stable cursor within its account and table. A watermark is the highest persisted cursor available to queries. UUID-based deduplication handles retry duplicates. Tables are logical: the SQL guard rewrites them to the correct storage partition and rejects unsafe sources and mutations.
 
@@ -24,7 +24,7 @@ Notifications are always-on queries triggered by records or cron schedules, with
 
 The browser has Tables, Space Windows, Notifications, and Settings, and uses [Silicon UI](https://ui.teamofsilicons.com). Accounts can switch saved contexts. The CLI and Rust package expose all resource creation, reading, editing, deletion, key rotation, queries, runtime tools, and session operations. Capabilities requiring a browser return a URL.
 
-The browser event package supports framework-independent analytics and explicit event recording. The local daemon, runtime, and SDKs remain usable independently of the UI.
+The browser package captures what happens in a page (views, clicks, errors, speed, the visitor's browser and rough place) next to explicit event recording, keeps it in the browser until the server has it, and works with any framework. Both recording packages describe the application that uses them, for that application's owner only; Space Station itself reports nothing. The local daemon, runtime, and SDKs remain usable independently of the UI.
 
 ## Implementation principles
 

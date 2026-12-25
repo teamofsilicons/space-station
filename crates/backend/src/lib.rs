@@ -7,9 +7,12 @@
 
 pub mod access;
 pub mod accounts;
+pub mod activity;
+pub mod cache;
 pub mod config;
 pub mod crypto;
 pub mod dev_errors;
+pub mod enrich;
 pub mod http;
 pub mod ingest;
 pub mod live;
@@ -55,6 +58,9 @@ impl App {
             hub: Default::default(),
             keys: Default::default(),
             visible: Default::default(),
+            answers: Default::default(),
+            activity: Default::default(),
+            totals: Default::default(),
         }));
         let listener = listen(state.cfg.bind).await?;
         let addr = listener.local_addr()?;

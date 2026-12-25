@@ -1,0 +1,109 @@
+.skip {
+  position: fixed;
+  z-index: var(--layer-tooltip);
+  top: var(--space-related);
+  left: var(--space-related);
+  padding: var(--space-related) var(--space-inset);
+  border-radius: var(--radius-control);
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font: var(--label);
+  text-decoration: none;
+  translate: 0 -200%;
+}
+.skip:focus-visible { translate: none; }
+
+.header {
+  position: sticky;
+  z-index: var(--layer-sticky);
+  top: 0;
+  view-transition-name: site-nav;
+}
+
+.bar {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr max-content 1fr;
+  align-items: center;
+  gap: var(--space-inset);
+  height: var(--nav-height);
+  padding-inline: max(var(--gutter), 50% - var(--page-max) / 2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+/* The paper is its own layer, so a phone's links can slide between it and the page. */
+.bar::after {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: var(--background);
+  content: "";
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: var(--space-related);
+  min-height: var(--control-height-md);
+  color: var(--foreground);
+  font: var(--label);
+  font-size: var(--text-base);
+  font-weight: var(--weight-title);
+  letter-spacing: var(--tracking-display);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.brand svg { transition: rotate var(--duration-expressive) var(--ease-standard); }
+
+.links { display: flex; align-items: center; gap: var(--space-tight); }
+.links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-height-sm);
+  padding-inline: var(--space-group);
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font: var(--label);
+  letter-spacing: var(--label-tracking);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard);
+}
+.links a[aria-current="page"] { background: var(--accent-subtle); color: var(--accent-strong); }
+
+.actions { --primary: var(--accent); justify-self: end; }
+
+@media (hover: hover) and (pointer: fine) {
+  .links a:hover:not([aria-current]) { background: var(--surface-muted); color: var(--foreground); }
+  .brand:hover svg { rotate: 45deg; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .brand svg, .links a { transition: none; }
+}
+
+@media (width < 52rem) {
+  .header { margin-bottom: calc(var(--control-height-md) + 1px); }
+  .bar { grid-template-columns: 1fr max-content; }
+  .links {
+    position: absolute;
+    z-index: -1;
+    inset: 100% 0 auto;
+    justify-content: space-between;
+    gap: 0;
+    height: var(--control-height-md);
+    padding-inline: calc(var(--gutter) - var(--space-tight) * 1.5);
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--background);
+    overflow-x: auto;
+    scrollbar-width: none;
+    animation: tuck linear both;
+    animation-timeline: scroll();
+    animation-range: 72px 180px;
+  }
+  .links:focus-within { animation: none; }
+  .links a { min-height: calc(var(--control-height-sm) - var(--space-tight)); padding-inline: calc(var(--space-tight) * 1.5); font-size: clamp(var(--text-xs), 3.5vw, var(--text-sm)); --focus-outline-offset: -2px; }
+}
+@keyframes tuck { to { transform: translateY(-101%); visibility: hidden; } }
+@supports not (animation-timeline: scroll()) {
+  .links { animation: none; }
+}

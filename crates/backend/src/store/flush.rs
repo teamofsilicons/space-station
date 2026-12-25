@@ -1,15 +1,17 @@
-//! The flusher: the only place cursors are assigned. Every second, or as soon as 16 MB wait, it
-//! turns the head of `staging` into one `INSERT … FORMAT JSONEachRow`, survives a crash through
-//! the `flushing` key and ClickHouse's deduplication token, quarantines rows ClickHouse refuses
-//! in `dead`, and broadcasts `Flushed`. `Watermarks` is what everyone else reads: the last cursor
-//! a successful flush landed while this process is the flusher, else `max(cursor)` from
-//! ClickHouse, re-read at most once a flush interval so the other half of a deploy keeps up.
+//! The flusher: the only place cursors are assigned. As soon as records are staged, and at most
+//! once a second, it turns the head of `staging` into one `INSERT … FORMAT JSONEachRow`, survives
+//! a crash through the `flushing` marker and ClickHouse's deduplication token, takes smaller bites
+//! when ClickHouse is short of memory, quarantines rows it refuses in `dead`, and broadcasts what
+//! landed. `Watermarks` is what everyone else reads: the last cursor a successful flush landed
+//! while this process is the flusher, else `max(cursor)` from ClickHouse, re-read at most once a
+//! flush interval so the other half of a deploy keeps up.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,6 +21,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::clickhouse::u64_of;
+use super::stage::BLOB;
 use super::{ChError, Clickhouse, Lease, Store, now_ms};
 use crate::{dev_errors, lock};
 
@@ -31,16 +34,30 @@ pub struct Flushed {
     pub to: u64,
 }
 
-/// Rows read from `staging` per drain.
-const CHUNK: usize = 10_000;
+/// Elements read from `staging` at a time; an element is up to 1 MB of lines.
+const PAGE: isize = 16;
+/// The smallest bite taken when ClickHouse keeps running out of memory.
+const FLUSH_MIN: usize = 512 << 10;
+/// Failures of one flush before it is given up for a smaller one.
+const TRIES: u32 = 3;
 
 /// Cleanup must be atomic: a crash after trimming staging but before clearing the marker would
 /// replay the same trim against the next records. The identity check also makes a stale holder
-/// harmless if another holder has already completed this flush or begun the next one.
+/// harmless if another holder has already completed this flush or begun the next one. A flush that
+/// emptied `staging` says how many seconds ago it began: what was staged before that has landed,
+/// so ids older than five minutes at that point need no remembering.
 const FINISH: &str = "local pending = redis.call('GET', KEYS[2])\n\
     if not pending or cjson.decode(pending).flush_id ~= ARGV[1] then return 0 end\n\
     redis.call('LTRIM', KEYS[1], ARGV[2], -1)\n\
     redis.call('DEL', KEYS[2])\n\
+    if redis.call('DECRBY', KEYS[3], ARGV[3]) < 0 or redis.call('EXISTS', KEYS[1]) == 0 then\n\
+      redis.call('DEL', KEYS[3])\n\
+    end\n\
+    if ARGV[4] ~= '' then\n\
+      local oldest = math.floor((redis.call('TIME')[1] - ARGV[4]) / 100) - 3\n\
+      for set = redis.call('GET', KEYS[4]) or oldest - 4, oldest - 1 do redis.call('UNLINK', 'dedup:' .. set) end\n\
+      redis.call('SET', KEYS[4], oldest)\n\
+    end\n\
     return 1";
 
 /// Per (org, table): the watermark, the cursor counter once this process has assigned one, and
@@ -122,10 +139,23 @@ impl Watermarks {
         lock(&self.marks).entry((org.to_owned(), table.to_owned())).or_default().watermark = to;
     }
 
-    /// This process took the flusher's role, or lost it: forget everything, so the next use
-    /// re-reads ClickHouse and re-seeds the counters.
-    fn flushing(&self, yes: bool) {
-        self.flushing.store(yes, Relaxed);
+    /// This process took the flusher's role: start over from what ClickHouse holds, every table
+    /// in one read, which re-seeds the counters. Until this succeeds nothing may be flushed.
+    async fn take(&self) -> Result<(), ChError> {
+        let sql = "SELECT org_id, table_id, max(cursor) AS m FROM records GROUP BY org_id, table_id FORMAT JSONEachRow";
+        let rows = self.ch.query_admin(sql, &[]).await?;
+        let mark = |r: &serde_json::Value| {
+            let key = (r["org_id"].as_str()?.to_owned(), r["table_id"].as_str()?.to_owned());
+            Some((key, Mark { watermark: u64_of(&r["m"])?, ..Mark::default() }))
+        };
+        *lock(&self.marks) = rows.iter().filter_map(mark).collect();
+        self.flushing.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// The role is gone: forget everything, so the next use re-reads ClickHouse.
+    fn leave(&self) {
+        self.flushing.store(false, Relaxed);
         lock(&self.marks).clear();
     }
 }
@@ -163,127 +193,219 @@ struct RowHead {
     cursor: u64,
 }
 
-/// One drain, kept in Redis under `flushing` from before its INSERT until it has landed.
+/// One drain, kept in Redis under `flushing` from before its INSERT until it has landed. The rows
+/// stay at the head of `staging`, so this is all it takes to build the very same INSERT again.
 #[derive(Serialize, Deserialize)]
 struct Pending {
     flush_id: String,
-    /// Lines of `staging` this covers, trimmed once landed.
+    /// Elements of `staging` this covers, trimmed once landed.
     n: usize,
-    body: String,
+    now: i64,
     marks: Vec<Flushed>,
+}
+
+/// A `Pending` with its INSERT body, and what else the head of `staging` held.
+struct Flush {
+    pending: Pending,
+    body: Bytes,
+    dead: Vec<String>,
+    /// Bytes of `staging` this covers.
+    bytes: usize,
+    /// When it was read, if it held all there was.
+    drained: Option<Instant>,
 }
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 
 /// Drains while the lease is held; returns once `stop` is set and the in-flight flush is done.
 pub async fn run(store: Store, mut lease: Lease, mut stop: watch::Receiver<bool>) {
-    let mut was_held = false;
+    let mut flusher = Flusher { store, holding: false, bite: FLUSH_BYTES, failures: 0 };
     while !*stop.borrow() {
         if !lease.held() {
-            if std::mem::take(&mut was_held) {
-                store.watermarks.flushing(false);
+            if std::mem::take(&mut flusher.holding) {
+                flusher.store.watermarks.leave();
             }
             tokio::select! { _ = lease.changed() => {}, _ = stop.changed() => {} }
             continue;
         }
-        if !was_held {
-            was_held = true;
-            store.watermarks.flushing(true);
-            inherited(&store).await;
-        }
-        let wait = match step(&store).await {
+        let started = tokio::time::Instant::now();
+        let (failed, wait) = match flusher.step().await {
             Ok(true) => continue,
-            Ok(false) => Duration::from_millis(FLUSH_INTERVAL_MS),
+            Ok(false) => (false, Duration::from_millis(FLUSH_INTERVAL_MS)),
             Err(e) => {
                 tracing::warn!("flush failed, retrying: {e}");
-                Duration::from_secs(1)
+                (true, Duration::from_secs(1))
             }
         };
+        // Records that arrive after a quiet second are flushed at once. The sleep in between is
+        // for the ones another process staged, which nothing here announces.
         tokio::select! {
+            _ = flusher.store.stager.landed.notified(), if !failed => {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(started + wait) => {}
+                    _ = stop.changed() => {}
+                }
+            }
             _ = tokio::time::sleep(wait) => {}
-            _ = store.staged.full() => {}
             _ = lease.changed() => {}
             _ = stop.changed() => {}
         }
     }
 }
 
-/// What a previous holder left behind, said once when this process takes the lease: rows waiting
-/// in `staging` and a flush that was interrupted before it landed. A clean handover says nothing.
-async fn inherited(store: &Store) {
-    let mut redis = store.redis.clone();
-    let staged: usize = redis.llen("staging").await.unwrap_or(0);
-    let interrupted = redis.get::<_, Option<String>>("flushing").await.ok().flatten();
-    let interrupted = interrupted.and_then(|json| serde_json::from_str::<Pending>(&json).ok());
-    match interrupted {
-        Some(pending) => tracing::info!(
-            "engine lease taken with {staged} staged rows waiting; re-landing interrupted flush {} of {} rows first",
-            pending.flush_id,
-            pending.n
-        ),
-        None if staged > 0 => tracing::info!("engine lease taken with {staged} staged rows waiting; draining them"),
-        None => {}
+struct Flusher {
+    store: Store,
+    holding: bool,
+    /// How much to take next: `FLUSH_BYTES`, halved while ClickHouse is out of memory.
+    bite: usize,
+    failures: u32,
+}
+
+impl Flusher {
+    /// Lands the interrupted flush if there is one, else the next bite; `true` when more waits.
+    async fn step(&mut self) -> Result<bool, Fault> {
+        let mut redis = self.store.redis.clone();
+        if !self.holding {
+            self.store.watermarks.take().await?;
+            self.holding = true;
+            let waiting: usize = redis.llen("staging").await?;
+            if waiting > 0 {
+                tracing::info!("{waiting} staged elements were waiting for a flusher; draining them");
+            }
+        }
+        let flush = match redis.get::<_, Option<String>>("flushing").await? {
+            Some(json) => rebuild(&self.store, &json).await?,
+            None => match prepare(&self.store, self.bite).await? {
+                Some(flush) => flush,
+                None => return Ok(false),
+            },
+        };
+        let more = flush.bytes + BLOB >= self.bite;
+        match land(&self.store, &flush).await {
+            Ok(()) => {}
+            Err(ChError::Http { message, .. }) if message.contains("MEMORY_LIMIT_EXCEEDED") => {
+                self.failures += 1;
+                if self.failures >= TRIES && flush.pending.n > 1 && !landed(&self.store, &flush.pending).await? {
+                    self.failures = 0;
+                    self.bite = (flush.bytes / 2).max(FLUSH_MIN);
+                    let _: () = redis.del("flushing").await?;
+                    tracing::warn!("ClickHouse is out of memory; flushing {} KB at a time", self.bite >> 10);
+                }
+                return Err(message.into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.failures = 0;
+        self.bite = (self.bite * 2).min(FLUSH_BYTES);
+        finish(&self.store, flush).await?;
+        Ok(more)
     }
 }
 
-/// Lands the interrupted flush if there is one, else the next chunk; `true` when a full chunk
-/// went, so the caller should not wait for the tick.
-async fn step(store: &Store) -> Result<bool, Fault> {
-    let mut redis = store.redis.clone();
-    let pending = match redis.get::<_, Option<String>>("flushing").await? {
-        Some(json) => serde_json::from_str(&json)?,
-        None => match prepare(store).await? {
-            Some(pending) => pending,
-            None => return Ok(false),
-        },
-    };
-    let full = pending.n == CHUNK || pending.body.len() >= FLUSH_BYTES;
-    commit(store, pending).await?;
-    Ok(full)
+/// The first elements of `staging`: exactly `n` when given, else about `bytes` worth.
+/// Also says whether that was all of them.
+async fn head(store: &Store, n: Option<usize>, bytes: usize) -> Result<(Vec<String>, bool), Fault> {
+    let (mut redis, mut lines, mut size, mut page) = (store.redis.clone(), Vec::<String>::new(), 0, PAGE);
+    loop {
+        let from = lines.len();
+        let last = n.map_or(from as isize + page, |n| n as isize) - 1;
+        let more: Vec<String> = redis.lrange("staging", from as isize, last).await?;
+        let read = more.len() as isize;
+        for line in more {
+            if n.is_none() && size > 0 && size + line.len() > bytes {
+                return Ok((lines, false));
+            }
+            size += line.len();
+            lines.push(line);
+        }
+        if n.is_some() || read < page || size >= bytes {
+            return Ok((lines, n.is_none() && read < page));
+        }
+        // Small elements: ask for as many as would fill the bite, going by the ones seen so far.
+        page = ((bytes - size) * lines.len() / size.max(1)).clamp(PAGE as usize, 10_000) as isize;
+    }
 }
 
-/// Reads the head of `staging`, assigns cursors and `registered_ts_ms`, writes `flushing`.
-async fn prepare(store: &Store) -> Result<Option<Pending>, Fault> {
-    let mut redis = store.redis.clone();
-    let lines: Vec<String> = redis.lrange("staging", 0, CHUNK as isize - 1).await?;
-    if lines.is_empty() {
+/// Takes a bite of `staging`, assigns cursors and `registered_ts_ms`, and writes `flushing`.
+async fn prepare(store: &Store, bite: usize) -> Result<Option<Flush>, Fault> {
+    let began = Instant::now();
+    let (elements, all) = head(store, None, bite).await?;
+    if elements.is_empty() {
         return Ok(None);
     }
-    store.staged.drained();
-    let (mut n, mut bytes) = (0, 0);
-    for line in &lines {
-        if n > 0 && bytes + line.len() > FLUSH_BYTES {
-            break;
-        }
-        bytes += line.len();
-        n += 1;
-    }
-    let lines = &lines[..n];
-    let parsed: Vec<Option<Staged>> = lines.iter().map(|l| serde_json::from_str(l).ok()).collect();
     let mut counts: BTreeMap<(&str, &str), u64> = BTreeMap::new();
-    for row in parsed.iter().flatten() {
+    let rows = parse(&elements);
+    for row in rows.iter().filter_map(|row| row.as_ref().ok()) {
         *counts.entry((row.org, row.table)).or_default() += 1;
     }
-    let mut cursors = BTreeMap::new();
+    let mut marks = Vec::with_capacity(counts.len());
     for ((org, table), count) in counts {
         let (from, first) = store.watermarks.reserve(org, table, count).await?;
-        let mark = Flushed { org: org.into(), table: table.into(), from, to: first + count - 1 };
-        cursors.insert((org, table), (first, mark));
+        marks.push(Flushed { org: org.into(), table: table.into(), from, to: first + count - 1 });
     }
-    let (now, mut body, mut dead) = (now_ms(), Vec::with_capacity(bytes + 128 * n), Vec::new());
-    for (line, row) in lines.iter().zip(parsed) {
-        let Some(row) = row else {
-            dead.push(line.as_str());
-            continue;
+    let pending = Pending { flush_id: Uuid::new_v4().to_string(), n: elements.len(), now: now_ms(), marks };
+    let mut flush = build(pending, &elements, rows)?;
+    flush.drained = all.then_some(began);
+    let _: () = store.redis.clone().set("flushing", serde_json::to_string(&flush.pending)?).await?;
+    Ok(Some(flush))
+}
+
+/// The flush a marker describes, from the elements it covers, which are still where they were. A
+/// marker written before 0.6 carries its body and no time.
+async fn rebuild(store: &Store, marker: &str) -> Result<Flush, Fault> {
+    #[derive(Deserialize)]
+    struct Old {
+        flush_id: String,
+        n: usize,
+        body: String,
+        marks: Vec<Flushed>,
+    }
+    if let Ok(Old { flush_id, n, body, marks }) = serde_json::from_str(marker) {
+        let pending = Pending { flush_id, n, now: 0, marks };
+        return Ok(Flush { pending, body: body.into(), dead: Vec::new(), bytes: 0, drained: None });
+    }
+    let pending: Pending = serde_json::from_str(marker)?;
+    let (elements, _) = head(store, Some(pending.n), 0).await?;
+    build(pending, &elements, parse(&elements))
+}
+
+type Parsed<'a> = Vec<Result<Staged<'a>, &'a str>>;
+
+/// Every line of every element: a row, or the text that is not one.
+fn parse(elements: &[String]) -> Parsed<'_> {
+    elements.iter().flat_map(|e| e.lines()).map(|line| serde_json::from_str(line).map_err(|_| line)).collect()
+}
+
+/// The INSERT body. Cursors count up to each mark's `to` in staging order, so the same marker
+/// over the same elements gives the same bytes.
+fn build(pending: Pending, elements: &[String], rows: Parsed) -> Result<Flush, Fault> {
+    let bytes = elements.iter().map(String::len).sum();
+    let mut counts: HashMap<(&str, &str), u64> = HashMap::new();
+    for row in rows.iter().filter_map(|row| row.as_ref().ok()) {
+        *counts.entry((row.org, row.table)).or_default() += 1;
+    }
+    let mut next: HashMap<(&str, &str), u64> = HashMap::with_capacity(counts.len());
+    for mark in &pending.marks {
+        let key = (mark.org.as_str(), mark.table.as_str());
+        next.insert(key, mark.to + 1 - counts.get(&key).copied().unwrap_or(0));
+    }
+    let (mut body, mut dead) = (Vec::with_capacity(bytes + 64 * rows.len()), Vec::new());
+    for row in rows {
+        let row = match row {
+            Ok(row) => row,
+            Err(line) => {
+                dead.push(line.to_owned());
+                continue;
+            }
         };
-        let (next, _) = cursors.get_mut(&(row.org, row.table)).expect("counted above");
+        let next = next.get_mut(&(row.org, row.table)).ok_or("the flushing marker does not match staging")?;
         let out = Row {
             org_id: row.org,
             table_id: row.table,
             cursor: *next,
             record_id: row.record_id,
             event_ts_ms: row.event_ts_ms,
-            registered_ts_ms: now,
+            registered_ts_ms: pending.now,
             metadata: row.metadata,
             record: row.record,
         };
@@ -291,58 +413,86 @@ async fn prepare(store: &Store) -> Result<Option<Pending>, Fault> {
         serde_json::to_writer(&mut body, &out)?;
         body.push(b'\n');
     }
-    if !dead.is_empty() {
-        tracing::warn!("{} unparseable staging rows moved to dead", dead.len());
-        let _: usize = redis.rpush("dead", dead).await?;
-    }
-    let marks = cursors.into_values().map(|(_, mark)| mark).collect();
-    let pending = Pending { flush_id: Uuid::new_v4().to_string(), n, body: String::from_utf8(body)?, marks };
-    let _: () = redis.set("flushing", serde_json::to_string(&pending)?).await?;
-    Ok(Some(pending))
+    Ok(Flush { pending, body: body.into(), dead, bytes, drained: None })
 }
 
-/// The INSERT (row by row when ClickHouse refuses the block), then the trim and the broadcast.
-async fn commit(store: &Store, pending: Pending) -> Result<(), Fault> {
-    match store.ch.insert(pending.body.clone().into_bytes(), &pending.flush_id).await {
-        Ok(()) => {}
-        Err(ChError::Http { status: 400 | 413 | 422, message }) => {
-            tracing::warn!("flush {} refused ({message}), inserting row by row", pending.flush_id);
-            quarantine(store, &pending).await?;
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let mut redis = store.redis.clone();
-    let finished: bool = redis::Script::new(FINISH)
-        .key("staging")
-        .key("flushing")
-        .arg(&pending.flush_id)
-        .arg(pending.n)
-        .invoke_async(&mut redis)
-        .await?;
-    if !finished {
+/// The INSERT; when ClickHouse refuses the block, halves of it until the bad rows stand alone.
+async fn land(store: &Store, flush: &Flush) -> Result<(), ChError> {
+    let id = &flush.pending.flush_id;
+    if flush.body.is_empty() {
         return Ok(());
     }
-    for mark in pending.marks {
-        store.watermarks.set(&mark.org, &mark.table, mark.to);
-        let _ = store.flushed.send(mark);
+    let message = match store.ch.insert(flush.body.clone(), id).await {
+        Err(ChError::Http { status: 400 | 413 | 422, message }) => message,
+        other => return other,
+    };
+    tracing::warn!("flush {id} refused ({message}), looking for the rows at fault");
+    let ends: Vec<usize> = flush.body.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i + 1).collect();
+    let start = |row: usize| if row == 0 { 0 } else { ends[row - 1] };
+    let mut spans = halves(0, ends.len());
+    while let Some((from, to)) = spans.pop() {
+        let rows = flush.body.slice(start(from)..start(to));
+        match store.ch.insert(rows.clone(), &format!("{id}/{from}-{to}")).await {
+            Ok(()) => {}
+            Err(ChError::Http { status: 400 | 413 | 422, message }) if to - from == 1 => {
+                quarantine(store, &rows, id, &message).await;
+            }
+            Err(ChError::Http { status: 400 | 413 | 422, .. }) => spans.extend(halves(from, to)),
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
 
-/// Every row alone under its own token; a refused row goes to `dead` with a `dev_errors` entry.
-async fn quarantine(store: &Store, pending: &Pending) -> Result<(), Fault> {
+fn halves(from: usize, to: usize) -> Vec<(usize, usize)> {
+    let middle = from + (to - from) / 2;
+    [(middle, to), (from, middle)].into_iter().filter(|(a, b)| a < b).collect()
+}
+
+/// A row ClickHouse refused goes to `dead`, with a `dev_errors` entry for its account.
+async fn quarantine(store: &Store, line: &[u8], flush_id: &str, message: &str) {
+    let dead: Result<usize, _> = store.redis.clone().rpush("dead", line).await;
+    if let Err(e) = dead {
+        tracing::warn!("a refused row was not kept in dead: {e}");
+    }
+    if let Ok(head) = serde_json::from_slice::<RowHead>(line) {
+        let detail = json!({"cursor": head.cursor, "flush_id": flush_id});
+        dev_errors::insert(store, &head.org_id, "flush", &head.record_id, message, detail).await;
+    }
+}
+
+/// Is any of this flush in ClickHouse after all? Asked before giving up on its token.
+async fn landed(store: &Store, pending: &Pending) -> Result<bool, ChError> {
+    let Some(mark) = pending.marks.first() else { return Ok(false) };
+    let sql = "SELECT 1 FROM records WHERE org_id = {org:String} AND table_id = {table:String} \
+               AND cursor = {to:UInt64} LIMIT 1 FORMAT JSONEachRow";
+    let params = [("org", mark.org.as_str()), ("table", mark.table.as_str()), ("to", &mark.to.to_string())];
+    Ok(!store.ch.query_admin(sql, &params).await?.is_empty())
+}
+
+/// The trim, then the news.
+async fn finish(store: &Store, flush: Flush) -> Result<(), Fault> {
     let mut redis = store.redis.clone();
-    for (i, line) in pending.body.lines().enumerate() {
-        match store.ch.insert(line.as_bytes().to_vec(), &format!("{}/{i}", pending.flush_id)).await {
-            Ok(()) => {}
-            Err(ChError::Http { status: 400 | 413 | 422, message }) => {
-                let _: usize = redis.rpush("dead", line).await?;
-                let head: RowHead = serde_json::from_str(line)?;
-                let detail = json!({"cursor": head.cursor, "flush_id": pending.flush_id});
-                dev_errors::insert(store, &head.org_id, "flush", &head.record_id, &message, detail).await;
-            }
-            Err(e) => return Err(e.into()),
+    if !flush.dead.is_empty() {
+        tracing::warn!("{} unparseable staging rows moved to dead", flush.dead.len());
+        let _: usize = redis.rpush("dead", flush.dead).await?;
+    }
+    let finished: bool = redis::Script::new(FINISH)
+        .key("staging")
+        .key("flushing")
+        .key("staging:bytes")
+        .key("dedup:oldest")
+        .arg(&flush.pending.flush_id)
+        .arg(flush.pending.n)
+        .arg(flush.bytes)
+        .arg(flush.drained.map_or(String::new(), |at| (at.elapsed().as_secs() + 1).to_string()))
+        .invoke_async(&mut redis)
+        .await?;
+    if finished {
+        for mark in &flush.pending.marks {
+            store.watermarks.set(&mark.org, &mark.table, mark.to);
         }
+        let _ = store.flushed.send(flush.pending.marks.into());
     }
     Ok(())
 }

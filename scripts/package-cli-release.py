@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import sys
 import tarfile
 import tomllib
 
@@ -31,7 +32,7 @@ def archive(path, entries):
                 tar.addfile(entry, io.BytesIO(data))
 
 
-def package(root=ROOT, target_dir=None):
+def package(root=ROOT, target_dir=None, profile='release'):
     target_dir = target_dir or Path(os.environ.get('CARGO_TARGET_DIR', root / 'target'))
     version = tomllib.loads((root / 'crates/cli/Cargo.toml').read_text())['package']['version']
     manifest = f'schema_version: 1\napp_id: spacestation\nversion: {version}\ncommand: spacestation\ntargets:\n'
@@ -40,7 +41,7 @@ def package(root=ROOT, target_dir=None):
     for asset, target, triple in TARGETS:
         suffix = '.exe' if target.startswith('windows-') else ''
         executable = f'spacestation{suffix}'
-        directory = target_dir / triple / 'release'
+        directory = target_dir / triple / profile
         binary = (directory / executable).read_bytes()
         if not binary:
             raise ValueError(f'{triple}: executable is empty')
@@ -71,4 +72,5 @@ def package(root=ROOT, target_dir=None):
 
 
 if __name__ == '__main__':
-    print(package())
+    # The profile the builds were made with; `cli` is the small one.
+    print(package(profile=sys.argv[1] if len(sys.argv) > 1 else 'release'))

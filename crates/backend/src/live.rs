@@ -33,20 +33,21 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 /// Bound both message and frame sizes so idle unauthenticated sockets cannot reserve tens of MiB.
 /// Keep a 2 MiB allowance for subscriptions containing several SQL trigger predicates.
 const WS_MAX_MESSAGE: usize = 2 * 1024 * 1024;
+/// Each socket's read and write buffers. The default is 128 KB each, and most sockets are idle.
+pub const WS_BUFFER: usize = 8 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/ws/mission-control", any(upgrade))
 }
 
-/// Every open socket, so notifications can find their recipients.
+/// Every open socket by account, so notifications can find their recipients.
 #[derive(Default)]
 pub struct Hub {
-    sockets: Mutex<HashMap<u64, Socket>>,
+    sockets: Mutex<HashMap<String, HashMap<u64, Socket>>>,
     next: AtomicU64,
 }
 
 struct Socket {
-    org: String,
     identity: Identity,
     tx: UnboundedSender<String>,
 }
@@ -55,26 +56,44 @@ impl Hub {
     /// `frame` to every socket in `org` whose actor the recipients name.
     pub fn notify(&self, org: &str, recipients: &[String], frame: &Value) {
         let text = frame.to_string();
-        for socket in lock(&self.sockets).values() {
-            if socket.org == org && access::matches(&socket.identity, recipients) {
+        for socket in lock(&self.sockets).get(org).into_iter().flat_map(HashMap::values) {
+            if access::matches(&socket.identity, recipients) {
                 let _ = socket.tx.send(text.clone());
             }
         }
     }
 
-    fn attach(&self, org: &str, identity: Identity, tx: UnboundedSender<String>) -> u64 {
+    fn attach<'a>(&'a self, org: &'a str, identity: Identity, tx: UnboundedSender<String>) -> Attached<'a> {
         let id = self.next.fetch_add(1, Relaxed);
-        lock(&self.sockets).insert(id, Socket { org: org.to_owned(), identity, tx });
-        id
+        lock(&self.sockets).entry(org.to_owned()).or_default().insert(id, Socket { identity, tx });
+        Attached { hub: self, org, id }
     }
 }
 
-/// Detaches its socket from the hub when the session ends, however it ends.
-struct Attached<'a>(&'a AppState, u64);
+/// A socket's place in the hub, given up when the session ends, however it ends.
+struct Attached<'a> {
+    hub: &'a Hub,
+    org: &'a str,
+    id: u64,
+}
+
+impl Attached<'_> {
+    fn update(&self, identity: &Identity) {
+        if let Some(socket) = lock(&self.hub.sockets).get_mut(self.org).and_then(|org| org.get_mut(&self.id)) {
+            socket.identity = identity.clone();
+        }
+    }
+}
 
 impl Drop for Attached<'_> {
     fn drop(&mut self) {
-        lock(&self.0.hub.sockets).remove(&self.1);
+        let mut sockets = lock(&self.hub.sockets);
+        if let Some(org) = sockets.get_mut(self.org) {
+            org.remove(&self.id);
+            if org.is_empty() {
+                sockets.remove(self.org);
+            }
+        }
     }
 }
 
@@ -91,6 +110,8 @@ async fn upgrade(
     }
     ws.max_message_size(WS_MAX_MESSAGE)
         .max_frame_size(WS_MAX_MESSAGE)
+        .read_buffer_size(WS_BUFFER)
+        .write_buffer_size(WS_BUFFER)
         .on_upgrade(move |socket| session(socket, state, headers, org))
 }
 
@@ -127,7 +148,7 @@ async fn session(mut socket: WebSocket, state: AppState, headers: HeaderMap, org
     let (tx, mut frames) = mpsc::unbounded_channel::<String>();
     let (hit_tx, mut hits) = mpsc::unbounded_channel::<Hit>();
     let org = identity.org.clone();
-    let attached = Attached(&state, state.hub.attach(&org, identity.clone(), tx.clone()));
+    let attached = state.hub.attach(&org, identity.clone(), tx.clone());
     let mut subs: HashMap<String, Sub> = HashMap::new();
     let mut validated = Instant::now();
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
@@ -141,7 +162,7 @@ async fn session(mut socket: WebSocket, state: AppState, headers: HeaderMap, org
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => {
                     if validated.elapsed() >= CACHE_TTL {
-                        match renew(&state, &headers, &org, &mut subs, &tx, attached.1).await {
+                        match renew(&state, &headers, &org, &mut subs, &tx, &attached).await {
                             Ok(fresh) => {
                                 identity = fresh;
                                 validated = Instant::now();
@@ -179,7 +200,7 @@ async fn session(mut socket: WebSocket, state: AppState, headers: HeaderMap, org
                 None
             }
             _ = auth_check.tick() => {
-                match renew(&state, &headers, &org, &mut subs, &tx, attached.1).await {
+                match renew(&state, &headers, &org, &mut subs, &tx, &attached).await {
                     Ok(fresh) => { identity = fresh; validated = Instant::now(); }
                     Err(e) => return close(socket, e).await,
                 }
@@ -202,7 +223,7 @@ async fn renew(
     org: &str,
     subs: &mut HashMap<String, Sub>,
     tx: &UnboundedSender<String>,
-    socket_id: u64,
+    attached: &Attached<'_>,
 ) -> Result<Identity, ApiError> {
     let fresh = actor(state, headers, org).await?;
     if !subs.is_empty() {
@@ -219,9 +240,7 @@ async fn renew(
             allowed
         });
     }
-    if let Some(socket) = lock(&state.hub.sockets).get_mut(&socket_id) {
-        socket.identity = fresh.clone();
-    }
+    attached.update(&fresh);
     Ok(fresh)
 }
 

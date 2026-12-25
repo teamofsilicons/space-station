@@ -5,15 +5,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-/// `→ {"batch_id", "records": [...]}` — the oldest unacked records regardless of key.
+/// `→ {"batch_id", "sent_ts_ms", "resend", "contexts": [...], "records": [...]}` — the oldest
+/// unacked records regardless of key. All but the first and the last may be missing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Batch {
     pub batch_id: Uuid,
+    /// The sender's clock as this attempt leaves, from which the server tells how far off it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_ts_ms: Option<i64>,
+    /// Some record here may have reached the server longer ago than it remembers ids for, or
+    /// nobody knows: look in storage before accepting. It costs a query.
+    #[serde(default)]
+    pub resend: bool,
+    /// What the records say about where they happened, each once however many records share it.
+    /// At most `CONTEXTS_MAX` objects of at most `CONTEXT_MAX` bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<Value>,
     pub records: Vec<Entry>,
 }
 
 /// One record on the wire. `key` is the table key it was recorded under; the server resolves
 /// it and ignores `metadata.table_id`.
+///
+/// Stored as `metadata` is the context that `metadata.context` is the index of, with whatever else
+/// the sender put into `metadata` over it. `record_id`, `table_id` and `event_ts_ms` are columns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub key: String,
@@ -82,32 +97,4 @@ pub enum Code {
     Invalid,
     /// The whole frame was over `BATCH_MAX`.
     BatchTooLarge,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Entry;
-    use serde_json::json;
-
-    #[test]
-    fn legacy_host_metadata_is_not_forwarded_but_explicit_record_data_is_preserved() {
-        let metadata = json!({
-            "record_id": "00000000-0000-0000-0000-000000000001",
-            "table_id": "orders",
-            "event_ts_ms": 1,
-        });
-        let record = json!({"order": 42, "system": "explicit caller data"});
-        let mut legacy = json!({"key": "table-orders-test", "metadata": metadata, "record": record});
-        legacy["metadata"]["system"] = json!({"hostname": "private-host", "os": "private-os"});
-        legacy["metadata"]["cpu_pct"] = json!(12.5);
-        legacy["metadata"]["gpu_pct"] = json!(8.0);
-        legacy["metadata"]["ram_pct"] = json!(41.0);
-        legacy["metadata"]["disk_free_mb"] = json!(120000);
-
-        let entry: Entry = serde_json::from_value(legacy).unwrap();
-        let forwarded = serde_json::to_value(entry).unwrap();
-
-        assert_eq!(forwarded["metadata"], metadata);
-        assert_eq!(forwarded["record"], record);
-    }
 }

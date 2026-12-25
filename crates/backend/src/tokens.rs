@@ -1,5 +1,8 @@
 //! Account-owned access tokens and scoped API keys. Immutable account UUIDs resolve the
-//! owner; public handles are only display and audit information. Keys record their last use.
+//! owner; public handles are only display and audit information. Both record their last use, and
+//! `resolve` answers a busy one from memory.
+
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::State;
@@ -11,9 +14,10 @@ use serde_json::{Value, json};
 use space_station_shared::secrets::{access_token, api_key, sha256_hex};
 use uuid::Uuid;
 
-use crate::accounts::Identity;
+use crate::accounts::{Identity, Kind};
+use crate::cache::Answer;
 use crate::crypto;
-use crate::http::auth::Auth;
+use crate::http::auth::{Auth, Principal};
 use crate::http::{ApiError, AppState, Json, Path};
 
 pub fn routes() -> Router<AppState> {
@@ -69,6 +73,7 @@ async fn mint(state: &AppState, me: &Identity) -> Result<String, ApiError> {
     .bind(&principal_id)
     .execute(&state.store.pg)
     .await?;
+    state.accounts.forget(me.uuid);
     Ok(token)
 }
 
@@ -99,41 +104,49 @@ async fn mint_if_absent(state: &AppState, me: &Identity) -> Result<String, ApiEr
     }
 }
 
-fn due(last_used_at: Option<DateTime<Utc>>) -> bool {
-    last_used_at.is_none_or(|at| Utc::now() - at > TimeDelta::minutes(1))
+/// How long a resolved token or key is reused. Rotating, deleting or deactivating one here drops it
+/// at once; this bounds only what the other backend changes during the seconds a deploy hands over,
+/// while any number of viewers sharing a token cost one lookup per interval.
+const TRUST: Duration = Duration::from_secs(10);
+
+/// Whoever a `spacewindow-` or `apikey-` bearer speaks for.
+pub async fn resolve(state: &AppState, secret: &str) -> Result<Principal, ApiError> {
+    let hash = sha256_hex(secret);
+    let key = secret.starts_with("apikey-");
+    state.accounts.tokens.get(&hash, || lookup(state.clone(), hash.clone(), key)).await
 }
 
-/// The identity behind a `spacewindow-` bearer, in `org` when given.
-pub async fn by_access_token(state: &AppState, token: &str, org: Option<&str>) -> Result<Identity, ApiError> {
-    let hash = sha256_hex(token);
-    let sql = "SELECT t.org, o.actor, t.last_used_at FROM access_tokens t JOIN account_owners o ON o.namespace=t.org AND o.uuid::text=t.principal_id AND o.active WHERE t.token_hash = $1 AND ($2::text IS NULL OR t.org = $2)";
-    let row: Option<(String, String, Option<DateTime<Utc>>)> =
-        sqlx::query_as(sql).bind(&hash).bind(org).fetch_optional(&state.store.pg).await?;
-    let (org, actor, last_used_at) =
-        row.ok_or_else(|| ApiError::unauthorized("invalid_token", "unknown access token"))?;
-    if due(last_used_at) {
-        sqlx::query("UPDATE access_tokens SET last_used_at = now() WHERE token_hash = $1")
-            .bind(&hash)
-            .execute(&state.store.pg)
-            .await?;
-    }
-    Identity::resolve(state, &org, &actor).await
-}
+type LastUsed = Option<DateTime<Utc>>;
 
-/// The scopes of an `apikey-` bearer in `org`.
-pub async fn by_api_key(state: &AppState, key: &str) -> Result<(String, Vec<String>), ApiError> {
-    let hash = sha256_hex(key);
-    let sql = "SELECT k.org, k.scopes, k.last_used_at FROM api_keys k JOIN account_owners o ON o.namespace = k.org AND o.uuid=k.owner_uuid AND o.active WHERE k.key_hash = $1";
-    let row: Option<(String, Vec<String>, Option<DateTime<Utc>>)> =
-        sqlx::query_as(sql).bind(&hash).fetch_optional(&state.store.pg).await?;
-    let (org, scopes, last_used_at) = row.ok_or_else(|| ApiError::unauthorized("invalid_key", "unknown API key"))?;
-    if due(last_used_at) {
-        sqlx::query("UPDATE api_keys SET last_used_at = now() WHERE key_hash = $1")
-            .bind(&hash)
-            .execute(&state.store.pg)
-            .await?;
+async fn lookup(state: AppState, hash: String, key: bool) -> Answer<Principal> {
+    let until = Instant::now() + TRUST;
+    let (principal, last_used_at, touch) = if key {
+        let sql = "SELECT k.org, k.scopes, o.uuid, k.last_used_at FROM api_keys k JOIN account_owners o \
+                   ON o.namespace = k.org AND o.uuid = k.owner_uuid AND o.active WHERE k.key_hash = $1";
+        let row: Option<(String, Vec<String>, Uuid, LastUsed)> =
+            sqlx::query_as(sql).bind(&hash).fetch_optional(&state.store.pg).await?;
+        let (org, scopes, owner, used) = row.ok_or_else(|| ApiError::unauthorized("invalid_key", "unknown API key"))?;
+        (Principal::Key { org, scopes, owner }, used, "UPDATE api_keys SET last_used_at = now() WHERE key_hash = $1")
+    } else {
+        let sql = "SELECT t.org, o.actor, o.uuid, t.last_used_at FROM access_tokens t JOIN account_owners o \
+                   ON o.namespace = t.org AND o.uuid::text = t.principal_id AND o.active WHERE t.token_hash = $1";
+        let row: Option<(String, String, Uuid, LastUsed)> =
+            sqlx::query_as(sql).bind(&hash).fetch_optional(&state.store.pg).await?;
+        let unknown = || ApiError::unauthorized("invalid_token", "unknown access token");
+        let (org, id, uuid, used) = row.ok_or_else(unknown)?;
+        let kind = Kind::of(&id).ok_or_else(unknown)?;
+        let touch = "UPDATE access_tokens SET last_used_at = now() WHERE token_hash = $1";
+        (Principal::Actor(Identity { kind, id, uuid, org }), used, touch)
+    };
+    // Nobody waits for the bookkeeping, and once a minute is precise enough for it.
+    if last_used_at.is_none_or(|at| Utc::now() - at > TimeDelta::minutes(1)) {
+        tokio::spawn(async move {
+            if let Err(e) = sqlx::query(touch).bind(&hash).execute(&state.store.pg).await {
+                tracing::warn!("last_used_at could not be saved: {e}");
+            }
+        });
     }
-    Ok((org, scopes))
+    Ok((principal, until))
 }
 
 #[derive(sqlx::FromRow, Serialize)]
@@ -185,10 +198,11 @@ async fn create_key(
 
 async fn delete_key(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
     auth.actor()?;
-    let deleted = sqlx::query("DELETE FROM api_keys WHERE org = $1 AND id = $2")
+    let hash: Option<String> = sqlx::query_scalar("DELETE FROM api_keys WHERE org = $1 AND id = $2 RETURNING key_hash")
         .bind(auth.org())
         .bind(id)
-        .execute(&state.store.pg)
+        .fetch_optional(&state.store.pg)
         .await?;
-    if deleted.rows_affected() == 0 { Err(ApiError::not_found("api key")) } else { Ok(StatusCode::NO_CONTENT) }
+    state.accounts.tokens.forget(&hash.ok_or_else(|| ApiError::not_found("api key"))?);
+    Ok(StatusCode::NO_CONTENT)
 }

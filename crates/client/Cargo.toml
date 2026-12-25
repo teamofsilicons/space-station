@@ -14,9 +14,13 @@ space-station-shared.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+sysinfo = { version = "0.38", default-features = false, features = ["system", "disk", "network", "component"] }
 tungstenite = { version = "0.30", default-features = false, features = ["rustls-tls-webpki-roots", "handshake"] }
-ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1.2.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }

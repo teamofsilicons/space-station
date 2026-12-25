@@ -7,12 +7,11 @@ product.
 
 ```toml
 [dependencies]
-space-station = "0.5"
+space-station = "0.6"
 ```
 
 The package is published on [crates.io](https://crates.io/crates/space-station). MSRV 1.89.
-Version 0.5 removes automatic telemetry and machine metadata collection; update older installations
-to use this behavior.
+Every record says where it happened, unless you [turn that off](#metadata).
 
 It is synchronous throughout — every call is one request and one answer — and it never opens a
 browser. Supported platforms are macOS, Linux, and Windows 10 1803 or newer, using native local
@@ -20,8 +19,8 @@ sockets and platform file locks.
 
 ## Two halves
 
-**Recording** is [`SpaceClient`](#recording): a table key in, JSON records out, non-blocking,
-backed by the machine's daemon. **Managing** is `Auth` + `Space`: who you are, and one typed
+**Recording** is [`SpaceClient`](#recording): a table key in, JSON records out, on disk before
+`record()` returns, shipped by the machine's daemon. **Managing** is `Auth` + `Space`: who you are, and one typed
 method per operation.
 
 ```rust
@@ -183,24 +182,83 @@ let ss = SpaceClient::builder(&key)
 ss.record(serde_json::json!({"id": "o-42", "amount": 12.5}));
 ```
 
-`record()` stamps metadata, sanitises the value and pushes it into a bounded queue; a sender
-thread hands it to the machine's daemon, which spools it to disk and ships it over one WebSocket.
-It never blocks and never panics. `flush()` and `Drop` block — at most 5 s, or
+`record()` sanitises the value, describes the moment and writes one line to this client's own file in
+`<home>/spool/`. When it returns the record survives `kill -9`. It never waits for the network and
+never panics. A thread then tells the machine's daemon, which ships every client's lines over one
+WebSocket and forgets a line only on the server's ack.
+
+`flush()` and `Drop` block — at most 5 s, or
 `Builder::flush_timeout` — until the in-process daemon has had everything this client recorded
 acked by the server, so a program that records and returns from `main` still delivers; when a
-separate `spacestation daemon` carries the records it waits only until they are in that daemon's
-spool, which outlives the program. `flush()` answers `false` when the bound ran out first, and
-the spool keeps the lines for the next daemon. Server-side rejections (`Error::Rejected {
-record_id, code, reason }`) reach the `on_error` of the client whose in-process daemon sent the
-batch; when a separate daemon is carrying the records, they are that process's to report
-(`daemon status`), and this hook never sees them. `Builder` also takes `.url()`, `.home()` and
-`.flush_timeout()`.
-`daemon::status(home)` says whether a daemon is listening for that home, where its socket is and
-how many records are still unacked; `daemon::run(config)` is the daemon itself, in the
-foreground. `daemon::socket_path(home)` is where it listens: `<home>/daemon.sock` when that fits
+separate `spacestation daemon` carries the records it waits only until that daemon knows of
+them. `flush()` answers `false` when the bound ran out first, and the spool keeps the lines for the
+next daemon. A record the server refuses is kept in `<home>/rejected.jsonl` with the reason;
+`Error::Rejected { record_id, code, reason }` reaches the `on_error` of the client whose in-process
+daemon sent the batch, and when a separate daemon is carrying the records they are that process's to
+report. `Builder` also takes `.url()`, `.home()`, `.app()`, `.context()` and `.enrich()`.
+
+`daemon::status(home)` says whether a daemon is listening for that home, where its socket is, how
+many records are still unacked and how many were refused; `daemon::retry(home, key)` queues the
+refused ones again, with `Some(key)` those of that key's table and under it, for a table whose key
+was rotated; `daemon::run(config)` is the daemon itself, in the foreground.
+`daemon::socket_path(home)` is where it listens: `<home>/spool.sock` when that fits
 a socket address (104/108 bytes on macOS/Linux), else `<temp dir>/space-station-<hash of
 home>.sock`, so a long `home` moves only the socket. The whole path — limits, metadata,
 rejection codes — is in [Getting started](/docs/getting-started).
+
+### What can go wrong
+
+| | |
+|---|---|
+| your process is killed | nothing recorded is lost; the next daemon on the machine ships it |
+| the power goes | records are synced to the disk about once a second, so up to the last second can be lost |
+| the server is away for days | records wait on disk and are delivered exactly once when it is back |
+| the server refuses a record | it is kept in `rejected.jsonl` until you retry it |
+| the disk is full, or undelivered records take as much of it as is left | reported; 10,000 records wait in memory and are tried every second, then each one lost is a `QueueFull` |
+| the home cannot be written to | reported; records are kept under the temp dir instead |
+
+### <a id="metadata"></a>Metadata
+
+Every record's `metadata` says where it happened, about 1 KB that travels once per batch:
+
+| | |
+|---|---|
+| `source` `sdk` `seq` | `rust`, this crate and its version, and the record's number in its process: a gap is a record that did not arrive |
+| `app` | `name` (or `.app(name, version)`), `version`, `env`, `commit`, `region`, `instance` |
+| `os` | `name`, `version`, `kernel`, `arch` |
+| `host` | `name`, `id` (random, kept in the home), `cpu`, `cores`, `threads`, `ram_mb`, `swap_mb`, `disk_mb`, `boot_ts_ms`, `timezone`, `locale`, `virtualization`, `cloud`, `container`, `limits` (the cgroup's `cpus` and `ram_mb`), `k8s` (`namespace`, `pod`, `node`) |
+| `process` | `name`, `pid`, `started_ts_ms` |
+| `load` | `cpu_pct`, `ram_pct`, `swap_pct`, `load1`, `disk_free_mb`, `process_cpu_pct` (100 is one busy core), `process_ram_mb`, `threads`, `open_files`; at most 5 s old when the record was made |
+
+```rust
+let ss = SpaceClient::builder(&key)
+    .app("checkout", env!("CARGO_PKG_VERSION"))
+    .context(serde_json::json!({"tenant": "acme"}))   // your own fields, on every record
+    .build()?;
+```
+
+```sql
+SELECT metadata.host.name::String AS host, max(metadata.load.cpu_pct::Float64) AS cpu FROM orders GROUP BY host
+```
+
+What is unknown is left out. The deployment is read from the variables hosts set (`APP_ENV`,
+`NODE_ENV`, `RUST_ENV`, `APP_VERSION`, `GIT_COMMIT`, `GITHUB_SHA`, `AWS_REGION`, and those of
+Vercel, Railway, Fly, Render, Heroku, Cloud Run and Lambda), the cloud and the container from local
+files. No other variable is sent, and no command line, path or user name. `.enrich(false)`, or
+`SPACE_STATION_ENRICH=0`, leaves only your own fields.
+
+### Watching a machine
+
+`Monitor` reads the whole machine as a record: cpu in total and per core, memory, swap, load, disks
+with their traffic, network rates, the busiest processes by name, temperatures and uptime.
+
+```rust
+let mut monitor = space_station::Monitor::new();
+loop {
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    ss.record(monitor.read());
+}
+```
 
 ## Errors
 
@@ -210,7 +268,8 @@ message:
 | variant | |
 |---|---|
 | `InvalidKey` | the string is not `table-{id}-{32 hex}` |
-| `SizeExceeded { bytes }` · `QueueFull` | a record refused before it left the process |
+| `SizeExceeded { bytes }` | a record refused before it was kept |
+| `QueueFull` · `Lost { records }` | records lost: the disk takes none and 10,000 already wait in memory, or the program ended while they waited |
 | `Rejected { record_id, code, reason }` | the server's verdict on one record |
 | `Transport(..)` | Space Station could not be reached |
 | `Api { code, message }` | it answered, and said no; `code` is snake_case and stable — `context_changed` means the selected account changed |
@@ -219,13 +278,14 @@ message:
 
 ## Environment
 
-The crate reads no `.env` file and no variable on its own. Two helpers are there for a program
-that wants the conventions, and they are the only place the environment is consulted:
+The crate reads no `.env` file. A `SpaceClient` reads the deployment variables listed under
+[Metadata](#metadata), and `SPACE_STATION_ENRICH=0` stops that. Two helpers are there for a program
+that wants the conventions:
 
 | | |
 |---|---|
 | `default_url()` | `$SPACE_STATION_URL`, else the public Space Station |
-| `default_home()` | `$SILICON_HOME/.space-station`, else `$SPACE_STATION_HOME`, else `~/.space-station` — the shared base for the spool, lock and daemon socket. The CLI stores credentials below `accounts/<server-hash>/<profile>/` |
+| `default_home()` | `$SILICON_HOME/.space-station`, else `$SPACE_STATION_HOME`, else `~/.space-station` — the shared base for the spool, its lock and its socket. The CLI stores credentials below `accounts/<server-hash>/<profile>/` |
 
 The URL defaults to the *public* host, so point it at a local stack explicitly rather than by
 omission. Or skip the helpers and pass your own values to `Space::new`, `exchange`, `login` and

@@ -181,14 +181,14 @@ async fn run(state: &AppState, job: &mut Job, whole: bool) {
     match query::run(state, &job.org, None, &job.def.sql, &restrict).await {
         Err(e) => report(state, job, &e.message, json!({"code": e.code})).await,
         Ok(result) => {
-            for row in result["rows"].as_array().into_iter().flatten() {
+            let rows: Vec<Value> = serde_json::from_str(result.rows.get()).unwrap_or_default();
+            for row in &rows {
                 match event(row) {
                     Some((dedup_key, text, metadata)) => fire(state, job, dedup_key, text, metadata).await,
                     None => report(state, job, "a row is not {dedup_key, text, metadata}", row.clone()).await,
                 }
             }
-            let echoed = result["watermarks"].as_object().into_iter().flatten();
-            job.cursors.extend(echoed.filter_map(|(table, to)| Some((table.clone(), to.as_u64()?))));
+            job.cursors.extend(result.watermarks);
         }
     }
     let sql = "UPDATE notifications SET cursors = $2, last_cron_at = $3 WHERE id = $1";

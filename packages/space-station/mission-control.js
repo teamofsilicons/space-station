@@ -420,7 +420,8 @@
         // A 4xxx close is the server refusing this credential (4401) or this actor (4403), with a
         // reason: it is a dev error and reconnecting with the same credential cannot help.
         if (e.code >= 4000) return devError({ source: "host", message: `mission control refused the socket: ${e.code} ${e.reason || "no reason given"}` });
-        timer = setTimeout(connect, retry);
+        // Give or take half: a server restart cuts every viewer off at the same moment.
+        timer = setTimeout(connect, retry * (0.5 + Math.random()));
         retry = Math.min(retry * 2, 30_000);
       };
     }

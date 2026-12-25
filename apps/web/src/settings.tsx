@@ -1,197 +1,159 @@
 "use client";
-// Settings: your access token, webhooks, API keys, and this browser's appearance.
+// Settings: webhooks, API keys, the access token, and this browser's appearance.
 import { useState, type ReactNode } from "react";
-import { Badge } from "@/components/silicon-ui/badge/badge";
-import { Button } from "@/components/silicon-ui/button/button";
-import { Checkbox } from "@/components/silicon-ui/checkbox/checkbox";
-import { Input } from "@/components/silicon-ui/input/input";
+import { Badge } from "@teamofsilicons/silicon-ui/badge";
+import { Button } from "@teamofsilicons/silicon-ui/button";
+import { Checkbox } from "@teamofsilicons/silicon-ui/checkbox";
+import { ConfirmMorph } from "@teamofsilicons/silicon-ui/confirm-morph";
+import { Input } from "@teamofsilicons/silicon-ui/input";
 import { api, type ApiKey, type Webhook } from "../lib/api";
-import { ago, ErrorText, Loading, Secret, Segmented, useAction, useResource } from "./ui";
-import { useWorkspace } from "./tabs";
-import { AccessToken } from "./windows";
+import { AccessToken } from "./access-token";
+import { refresh, useApi } from "./data";
+import { Secret } from "./dialog";
 import { Icon } from "./icons";
+import { useWorkspace } from "./tabs";
+import { useTitle } from "./tab";
 import { setTheme, useTheme, type Theme } from "./theme";
-
-function Row(p: { title: string; hint: string; children: ReactNode }) {
-  return (
-    <section className="setting">
-      <div className="setting-label">
-        <h2>{p.title}</h2>
-        <p className="muted">{p.hint}</p>
-      </div>
-      <div className="setting-body">{p.children}</div>
-    </section>
-  );
-}
+import { Ago, ErrorText, Loading, Page, Segmented, useAction } from "./ui";
 
 export function Settings() {
   const ws = useWorkspace();
   const theme = useTheme();
+  useTitle("Settings");
   return (
-    <div className="page-body">
-      <header className="page-head">
-        <div>
-          <h1>Settings</h1>
-          <p className="muted">Signed in as {ws.me.id}.</p>
-        </div>
-      </header>
-      <Row title="Access token" hint="Mission control runs your queries with it while you develop a window or a notification. Tied to your account; keep it in .env, never in code.">
-        <AccessToken hint={false} />
-      </Row>
+    <Page title="Settings" about={`These belong to ${ws.me.id}.`}>
       <Webhooks />
       <Keys />
-      <Row title="Appearance" hint="Follows your system unless you choose. Kept in this browser.">
+      <Setting title="Access token" about="For developing windows and notifications.">
+        <AccessToken />
+      </Setting>
+      <Setting title="Appearance" about="Kept in this browser.">
         <Segmented<Theme> label="Theme" value={theme} options={["system", "light", "dark"]} names={{ system: "System", light: "Light", dark: "Dark" }} onChange={setTheme} />
-      </Row>
-    </div>
+      </Setting>
+    </Page>
   );
 }
 
+const Setting = (p: { title: string; about: string; children: ReactNode }) => (
+  <section className="setting">
+    <div>
+      <h2>{p.title}</h2>
+      <p>{p.about}</p>
+    </div>
+    <div className="setting-body">{p.children}</div>
+  </section>
+);
+
 function Webhooks() {
-  const rows = useResource(() => api<Webhook[]>("/webhooks"));
+  const { data: rows, error } = useApi<Webhook[]>("/webhooks");
   const a = useAction();
   const [url, setUrl] = useState("");
   const [made, setMade] = useState<{ id: string; secret: string }>();
   return (
-    <Row title="Webhooks" hint="Signed notification deliveries to your HTTPS endpoint. Name one as webhook:<id> in a notification's recipients.">
-      {!rows.data ? (
-        <Loading error={rows.error} />
+    <Setting title="Webhooks" about="Signed deliveries of notifications to your HTTPS endpoint. Name one as webhook:id among a notification's recipients.">
+      {!rows ? (
+        <Loading error={error} lines={2} />
       ) : (
-        <div className="items">
-          {!rows.data.length && <p className="empty-line">No webhooks yet.</p>}
-          {rows.data.map((h) => (
-            <div key={h.id} className="item">
-              <Icon name="link" />
-              <div className="grow">
-                <code>{h.id}</code>
-                <small className="muted">{h.url}</small>
-              </div>
-              <small className="muted">
-                @{h.created_by} · {ago(h.created_at)}
-              </small>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="icon danger"
-                aria-label={`Delete webhook ${h.id}`}
-                disabled={a.busy}
-                onClick={() => {
-                  if (confirm("Delete this webhook? Deliveries to it will stop."))
-                    a.run(async () => {
-                      await api("/webhooks/" + h.id, "DELETE");
-                      await rows.reload();
-                    });
-                }}
-              >
-                <Icon name="trash" />
-              </Button>
-            </div>
-          ))}
-        </div>
+        rows.length > 0 && (
+          <ul className="rows">
+            {rows.map((h) => (
+              <Item key={h.id} icon="link" name={h.id} about={h.url} what="webhook" warning="Deliveries to it stop." path={`/webhooks/${h.id}`}>
+                <Ago at={h.created_at} />
+              </Item>
+            ))}
+          </ul>
+        )
       )}
-      {made && (
-        <div className="callout">
-          <span>
-            Signing secret for <code>{made.id}</code>
-          </span>
-          <Secret value={made.secret} once />
-        </div>
-      )}
+      {made && <Once text={<>Check deliveries from <code>{made.id}</code> with this signing secret.</>} value={made.secret} />}
       <form
-        className="inline-form"
+        className="form-line"
         onSubmit={(e) => {
           e.preventDefault();
           a.run(async () => {
             setMade(await api<{ id: string; secret: string }>("/webhooks", "POST", { url: url.trim() }));
             setUrl("");
-            await rows.reload();
+            await refresh("/webhooks");
           });
         }}
       >
-        <Input label="Endpoint URL" type="url" required placeholder="https://example.com/notifications" value={url} onChange={(e) => setUrl(e.currentTarget.value)} />
-        <Button type="submit" variant="secondary" disabled={a.busy}>
-          <Icon name="plus" /> Add webhook
+        <Input label="Endpoint" type="url" required pattern="https://.+" title="An address that starts with https://" placeholder="https://example.com/notifications" value={url} onChange={(e) => setUrl(e.currentTarget.value)} />
+        <Button type="submit" variant="secondary" loading={a.busy}>
+          Add webhook
         </Button>
       </form>
-      <ErrorText message={a.error} />
-    </Row>
+      <ErrorText title="The webhook was not added" message={a.error} />
+    </Setting>
   );
 }
 
+const SCOPES = { tables: "Read tables and run queries", notifications: "Read notifications" } as const;
+
 function Keys() {
-  const rows = useResource(() => api<ApiKey[]>("/api-keys"));
+  const { data: rows, error } = useApi<ApiKey[]>("/api-keys");
   const a = useAction();
   const [scopes, setScopes] = useState(["tables"]);
   const [made, setMade] = useState<{ id: string; key: string }>();
   return (
-    <Row title="API keys" hint="Read tables and run queries, or read notifications, as your signed-in carbon or silicon.">
-      {!rows.data ? (
-        <Loading error={rows.error} />
+    <Setting title="API keys" about="Let a program read as you, without signing in.">
+      {!rows ? (
+        <Loading error={error} lines={2} />
       ) : (
-        <div className="items">
-          {!rows.data.length && <p className="empty-line">No API keys yet.</p>}
-          {rows.data.map((k) => (
-            <div key={k.id} className="item">
-              <Icon name="key" />
-              <div className="grow">
-                <code>{k.id}</code>
-                <small className="muted">
-                  Last used {k.last_used_at ? ago(k.last_used_at) : "never"} · @{k.created_by}
-                </small>
-              </div>
-              <span className="chips">
+        rows.length > 0 && (
+          <ul className="rows">
+            {rows.map((k) => (
+              <Item key={k.id} icon="key" name={k.id} about={k.last_used_at ? <>used <Ago at={k.last_used_at} /></> : "never used"} what="API key" warning="Requests with it fail." path={`/api-keys/${k.id}`}>
                 {k.scopes.map((s) => (
-                  <Badge key={s} tone="info" size="sm">
+                  <Badge key={s} size="sm" tone="info">
                     {s}
                   </Badge>
                 ))}
-              </span>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="icon danger"
-                aria-label={`Delete API key ${k.id}`}
-                disabled={a.busy}
-                onClick={() => {
-                  if (confirm("Delete this API key? Requests with it will fail."))
-                    a.run(async () => {
-                      await api("/api-keys/" + k.id, "DELETE");
-                      await rows.reload();
-                    });
-                }}
-              >
-                <Icon name="trash" />
-              </Button>
-            </div>
-          ))}
-        </div>
+              </Item>
+            ))}
+          </ul>
+        )
       )}
-      {made && (
-        <div className="callout">
-          <span>
-            Key <code>{made.id}</code>
-          </span>
-          <Secret value={made.key} once />
-        </div>
-      )}
+      {made && <Once text={<>This is the key <code>{made.id}</code>.</>} value={made.key} />}
       <form
-        className="inline-form"
+        className="choices"
         onSubmit={(e) => {
           e.preventDefault();
           a.run(async () => {
             setMade(await api<{ id: string; key: string }>("/api-keys", "POST", { scopes }));
-            await rows.reload();
+            await refresh("/api-keys");
           });
         }}
       >
-        {["tables", "notifications"].map((s) => (
-          <Checkbox key={s} label={s} checked={scopes.includes(s)} onCheckedChange={() => setScopes((old) => (old.includes(s) ? old.filter((x) => x !== s) : [...old, s]))} />
+        {Object.entries(SCOPES).map(([s, label]) => (
+          <Checkbox key={s} label={label} checked={scopes.includes(s)} onCheckedChange={(on) => setScopes((old) => (on ? [...old, s] : old.filter((x) => x !== s)))} />
         ))}
-        <Button type="submit" variant="secondary" disabled={a.busy || !scopes.length}>
-          <Icon name="plus" /> Create key
+        <Button type="submit" variant="secondary" loading={a.busy} disabled={!scopes.length}>
+          Create key
         </Button>
       </form>
-      <ErrorText message={a.error} />
-    </Row>
+      <ErrorText title="The key was not created" message={a.error} />
+    </Setting>
   );
 }
+
+/** One webhook or key in its list, with a delete that asks first. */
+function Item(p: { icon: string; name: string; about: ReactNode; what: string; warning: string; path: string; children: ReactNode }) {
+  return (
+    <li>
+      <div>
+        <Icon name={p.icon} />
+        <span>
+          <code>{p.name}</code> <small>{p.about}</small>
+        </span>
+        <small className="row">{p.children}</small>
+        <ConfirmMorph label="Delete" prompt={p.warning} confirmLabel="Delete" onConfirm={async () => (await api(p.path, "DELETE"), await refresh(p.path.replace(/\/[^/]+$/, "")))} />
+      </div>
+    </li>
+  );
+}
+
+const Once = (p: { text: ReactNode; value: string }) => (
+  <div className="once">
+    <p>{p.text}</p>
+    <Secret value={p.value} once />
+  </div>
+);

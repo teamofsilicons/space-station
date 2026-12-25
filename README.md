@@ -30,7 +30,7 @@ Accounts are keyed by their permanent UUID. Public handles (`c:alice`, `si:tos`)
 
 ```toml
 [dependencies]
-space-station = "0.5"
+space-station = "0.6"
 ```
 
 ```rust,ignore
@@ -50,7 +50,7 @@ The Rust library exposes every operation. The CLI is a shell over it; the browse
 - `crates/cli`: native `spacestation` command and private local sessions.
 - `crates/backend`: Axum API, Accounts integration, SQL guard, ingestion, live views, and notifications.
 - `apps/web`: Next.js (React) frontend built from [Silicon UI](https://ui.teamofsilicons.com) components, and public docs.
-- `packages/`: JavaScript runtime and retired browser SDK compatibility package.
+- `packages/`: the Space Window runtime and its dev server, and the browser capture package.
 - `infra/production`: native AWS deployment; `infra/apps`: Silicon Apps publishing.
 
 ## Development and production
@@ -59,6 +59,6 @@ See [development](docs/DEVELOPING.md), [architecture](docs/ARCHITECTURE.md), [Ac
 
 Validate changes with workspace tests/builds, the frontend typecheck/build, and account, ingestion, query, and logout smoke checks.
 
-Space Station does not automatically collect or send usage, browser, CLI, server, or machine telemetry. Records are sent only through explicit application recording. The retired browser SDK is inert as of `0.1.2`.
+Space Station reports nothing about the people who use it: not its website, CLI or backend. The two recording packages describe where a record came from, the browser or the machine of the application that uses them, and send that with the application's own records, into its owner's tables and nowhere else. What they add, and how to add less, is in the docs for the [browser](https://spacestation.teamofsilicons.com/docs/web) and for [Rust](https://spacestation.teamofsilicons.com/docs/rust).
 
 [MIT](LICENSE).

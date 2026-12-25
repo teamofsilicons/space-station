@@ -23,8 +23,8 @@ assert!(secrets::find_secret("// leftover: apikey-0123456789abcdef0123456789abcd
 
 - `limits` — every number from the specification: 32 KB per value, 256 KB per record, 8 MB per
   batch, 64 KB of SiliconJSON, the 1 s / 16 MB flush, the 5-minute dedup window.
-- `wire` — `Batch`, `Entry`, `Metadata`, `Ack`, `Rejection`, `Code`: what a daemon sends and what
-  the server answers.
+- `wire` — `Batch` (records, the contexts they point at, the sender's clock, `resend`), `Entry`,
+  `Metadata`, `Ack`, `Rejection`, `Code`: what a daemon sends and what the server answers.
 - `secrets` — minting, hashing and parsing table keys, access tokens, API keys and webhook
   secrets, plus `find_secret`, the scanner that refuses window code carrying any of them or a Silicon Accounts
   credential (STKs, refresh tokens, app secrets, and JWTs).

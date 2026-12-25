@@ -24,8 +24,34 @@ Every table has the same columns:
 | `record_id` | UUID | from the client library |
 | `event_ts_ms` | Int64 | when the app recorded it; the sort order |
 | `registered_ts_ms` | Int64 | when the server registered it |
-| `metadata` | JSON | record identity and event timestamp: `record_id`, `table_id`, `event_ts_ms` |
+| `metadata` | JSON | where the record came from: see below |
 | `record` | JSON | what the app sent |
+
+## Where a record came from
+
+The [browser](/docs/web) and [Rust](/docs/rust) packages describe their surroundings with every
+record, so any table can be cut by them without your app sending a thing:
+
+```sql
+SELECT metadata.geo.country::String AS country, metadata.browser.name::String AS browser,
+       count() AS errors
+FROM events
+WHERE record.event::String = 'error' AND metadata.app.version::String = '4.12.0'
+GROUP BY country, browser
+ORDER BY errors DESC
+```
+
+| paths | from |
+|---|---|
+| `source`, `sdk.name`, `sdk.version`, `app.name`, `app.version`, `app.env` | both |
+| `os.name`, `os.version`, `os.arch` | both |
+| `page.path`, `page.referrer`, `session.id`, `anonymous_id`, `user.id`, `campaign.source`, `browser.name`, `device.type`, `net.effective` | the browser |
+| `geo.country`, `geo.region`, `geo.city`, `net.ip`, `bot` | the server between the browser and Space Station |
+| `host.name`, `host.cloud`, `host.cores`, `host.ram_mb`, `process.name`, `load.cpu_pct`, `load.ram_pct`, `load.process_ram_mb` | the Rust package |
+| `clock_skew_ms` | Space Station, when the sender's clock is a second or more off |
+
+A path a sender did not fill is `NULL`, as for `record`. A query reads only the paths it names, so
+rich metadata costs a query nothing until it asks.
 
 ## Casting JSON paths
 

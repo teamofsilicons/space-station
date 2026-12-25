@@ -8,10 +8,20 @@ use axum::http::{HeaderMap, Method, StatusCode, header, request::Parts};
 use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::routing::get;
 use serde_json::json;
+use uuid::Uuid;
 
+#[derive(Clone)]
 pub enum Principal {
     Actor(Identity),
-    Key { org: String, scopes: Vec<String> },
+    Key { org: String, scopes: Vec<String>, owner: Uuid },
+}
+impl Principal {
+    pub fn owner(&self) -> Uuid {
+        match self {
+            Principal::Actor(i) => i.uuid,
+            Principal::Key { owner, .. } => *owner,
+        }
+    }
 }
 pub struct Auth(pub Principal);
 impl Auth {
@@ -57,15 +67,10 @@ pub async fn authenticate(
 ) -> Result<Principal, ApiError> {
     if let Some(token) = bearer(headers) {
         if token.starts_with(session::CLI_PREFIX) {
-            let s = session::load(state, token).await?.ok_or_else(unauthenticated)?;
-            return Ok(Principal::Actor(s.identity()));
+            return Ok(Principal::Actor(session::load(state, token).await?.identity));
         }
-        if token.starts_with("spacewindow-") {
-            return Ok(Principal::Actor(tokens::by_access_token(state, token, None).await?));
-        }
-        if token.starts_with("apikey-") {
-            let (org, scopes) = tokens::by_api_key(state, token).await?;
-            return Ok(Principal::Key { org, scopes });
+        if token.starts_with("spacewindow-") || token.starts_with("apikey-") {
+            return tokens::resolve(state, token).await;
         }
         return Err(unsupported_bearer());
     }
@@ -74,8 +79,7 @@ pub async fn authenticate(
     }
     let cookie = session::cookie_value(headers).ok_or_else(unauthenticated)?;
     session::guard_context(headers, &cookie)?;
-    let s = session::load(state, &cookie).await?.ok_or_else(unauthenticated)?;
-    Ok(Principal::Actor(s.identity()))
+    Ok(Principal::Actor(session::load(state, &cookie).await?.identity))
 }
 pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(str::trim)
@@ -101,8 +105,9 @@ pub fn routes() -> Router<AppState> {
 }
 async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     if let Some(token) = bearer(&headers) {
-        if token.starts_with("spacewindow-") {
-            let i = tokens::by_access_token(&state, token, None).await?;
+        if token.starts_with("spacewindow-")
+            && let Principal::Actor(i) = tokens::resolve(&state, token).await?
+        {
             return Ok(Json(json!({"id":i.id,"uuid":i.uuid,"kind":i.kind,"app":state.cfg.origin,"context_id":null,"expires_at":null})).into_response());
         }
         if !token.starts_with(session::CLI_PREFIX) {
@@ -111,7 +116,7 @@ async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Respons
     }
     let secret =
         bearer(&headers).map(str::to_owned).or_else(|| session::cookie_value(&headers)).ok_or_else(unauthenticated)?;
-    let s = session::load(&state, &secret).await?.ok_or_else(unauthenticated)?;
+    let s = session::load(&state, &secret).await?;
     let cookies =
         if bearer(&headers).is_none() { session::renew_cookies(&state, &headers, &secret, &s) } else { vec![] };
     Ok((AppendHeaders(cookies), [(header::CACHE_CONTROL, "no-store")], Json(s.public(&state))).into_response())

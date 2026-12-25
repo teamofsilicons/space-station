@@ -369,7 +369,7 @@ async fn test(State(state): State<AppState>, auth: Auth, Path(id): Id) -> Result
     let restrict = engine::restrict(&def, &serde_json::from_value(cursors).unwrap_or_default());
     let mut result = json!({"rows": [], "last_trigger_at": last});
     match query::run(&state, auth.org(), None, &def.sql, &restrict).await {
-        Ok(run) => result["rows"] = run["rows"].clone(),
+        Ok(run) => result["rows"] = serde_json::from_str(run.rows.get()).unwrap_or_default(),
         Err(e) => result["error"] = e.message.into(),
     }
     Ok(Json(result))
@@ -448,7 +448,7 @@ async fn validate(state: &AppState, me: &Identity, def: Def, recipients: &[Strin
 async fn shape(state: &AppState, org: &str, plan: &sql::Plan) -> Result<(), ApiError> {
     let describe = format!("DESCRIBE ({}) FORMAT JSONEachRow", plan.sql(org, &BTreeMap::new()));
     let columns = match state.store.ch.query_org(org, &describe).await {
-        Ok(columns) => columns,
+        Ok(lines) => crate::store::clickhouse::rows(&lines)?,
         Err(ChError::Http { message, .. }) => return Err(invalid("invalid_sql", message)),
         Err(e) => return Err(e.into()),
     };

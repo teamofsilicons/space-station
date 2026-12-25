@@ -46,7 +46,7 @@ pub(crate) fn origin(url: &str) -> Result<String, Error> {
         url.bytes().any(|b| b.is_ascii_control()),
     ) {
         (true, false, false, false) => Ok(url.to_string()),
-        _ => Err(Error::Local(format!("{url} is not a valid http(s) origin"))),
+        _ => Err(Error::Local(format!("{url:?} is not an origin like https://example.com or http://localhost:8080"))),
     }
 }
 
@@ -83,7 +83,12 @@ pub(crate) fn call<T: DeserializeOwned>(
         let e = &value["error"];
         return Err(match e["code"].as_str() {
             Some(code) => Error::Api { status, code: code.into(), message: e["message"].as_str().unwrap_or("").into() },
-            None => Error::Api { status, code: format!("http_{status}"), message: text },
+            // A gateway's error page says nothing a person could use.
+            None => {
+                let message =
+                    format!("{origin} answered {}, but not as Space Station: it may be restarting", res.status());
+                Error::Api { status, code: format!("http_{status}"), message }
+            }
         });
     }
     serde_json::from_value(value).map_err(|e| Error::Transport(format!("{method} {path}: unexpected reply: {e}")))

@@ -45,12 +45,42 @@ Sessions persist until expiration, revocation or logout. Transient failures do n
 | `POST /tables/{t}/rotate-key` | | `{key}` |
 | `DELETE /tables/{t}` | | the table now, its records by a background mutation |
 | `GET /tables/overview?window=5h` | `1m 5m 15m 1h 5h 1d 7d 30d` | totals, top 5, avg lag |
+| `GET /tables/activity?window=1h` | the same windows | `{step_ms, from_ms, tables: [{id, records, per_s, lag_ms, counts}]}`: arrivals over time, busiest first |
 | `POST /query` | `{sql, restrict?}` | `{rows, watermarks}` |
 
 `restrict` is `{table: {from?, to?}}`; a missing `to` becomes the table's watermark at query
 start, and the effective bounds come back as `watermarks`. In `rows`, every 64-bit integer is a
 JSON string — `cursor`, `event_ts_ms`, `registered_ts_ms`, and any `count()`, integer `sum()` or
 `::Int64` — see [SQL](/docs/sql); the `watermarks` values are numbers.
+
+## Sending records
+
+`POST /ingest` needs no credential but each record's table key, which can only write.
+
+```sh
+curl https://spacestation.teamofsilicons.com/api/ingest -H 'content-type: application/json' -d '{
+  "batch_id": "7f3a1c22-9b40-4d2e-9a1e-0f5c3b8e6d11",
+  "contexts": [{"app": {"name": "shop", "version": "4.12.0"}, "host": {"name": "web-3"}}],
+  "records": [{
+    "key": "table-orders-…",
+    "metadata": {"record_id": "0d0c6a54-5a4e-4a43-8f0e-2f6f0f6f9a11", "event_ts_ms": 1725000000000, "context": 0},
+    "record": {"id": "A-1", "amount": 9.5}
+  }]
+}'
+```
+
+| field | |
+|---|---|
+| `batch_id`, `record_id` | UUIDs you make. A record sent twice under one `record_id` is stored once |
+| `records` | up to 8 MB a batch, 256 KB a record |
+| `contexts` | optional, up to 64 of 16 KB: what the sender is. A record's `context` is an index into it, and that object becomes its [`metadata`](/docs/sql), with the record's other `metadata` fields over it |
+| `sent_ts_ms` | optional: your clock as you send, so a wrong one is noticed (`metadata.clock_skew_ms`) |
+| `resend` | set it when a record here was first sent more than four minutes ago. It is looked up before it is stored; leave it out otherwise |
+
+The answer is `{batch_id, status: "ok"}`, or `status: "rejected"` with
+`rejected: [{record_id, code, reason}]`: `duplicate` (it is stored already), `unauthorized`,
+`size_exceeded`, `invalid`. Everything not listed is stored. On `503`, a timeout or no answer, keep
+the batch and send it again. The [browser](/docs/web) and [Rust](/docs/rust) packages do all of this.
 
 ## Space Windows
 
@@ -100,7 +130,7 @@ Everything else answers `401 unauthorized` to an API key.
 
 | | |
 |---|---|
-| `/api/ws/ingest` | the daemon's channel: `{batch_id, records}` in, `{batch_id, status, rejected?}` out |
+| `/api/ws/ingest` | the daemon's channel: the frames of `POST /ingest`, one answer each |
 | `/api/ws/mission-control?account_context=` | the runtime's channel: `subscribe` / `subscribed` / `trigger` / `state` / `notification`; cookie clients include their context marker, bearer clients do not need it |
 
 The mission-control socket authenticates with the cookie or an `sscli-` / `spacewindow-` bearer

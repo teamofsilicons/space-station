@@ -1,12 +1,20 @@
 //! Account sessions survive browser and CLI restarts until Accounts expires or revokes them.
-//! Upstream refresh is serialized under a database lock; transient failures never erase a login.
-use super::{Identity, Kind, client::Tokens};
+//! A session is checked with Accounts once a minute and refreshed before its access token ends. No
+//! row is locked meanwhile: each step saves only over what it read, and transient failures never
+//! erase a login.
+use super::{
+    Identity, Kind,
+    client::{Account, AccountsError},
+    rename,
+};
 use crate::{
+    cache::Answer,
     crypto,
     http::{
         ApiError, AppState, Json, Query,
         auth::{bad_origin, bearer, origin_ok},
     },
+    notifications::engine,
 };
 use axum::{
     Router,
@@ -21,34 +29,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use space_station_shared::secrets::sha256_hex;
-use sqlx::{PgConnection, Row, postgres::PgRow};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 use uuid::Uuid;
 const COOKIE: &str = "ss_session";
 const LOGIN_COOKIE: &str = "ss_login";
 const GROUP_COOKIE: &str = "ss_accounts";
 pub const CLI_PREFIX: &str = "sscli-";
+/// How long a check with Accounts is believed, and how early an access token is refreshed.
 const MARGIN: TimeDelta = TimeDelta::seconds(60);
-const COLUMNS: &str = "s.*, o.namespace, o.actor AS current_actor";
 #[derive(Clone)]
 pub struct Session {
     pub id_hash: String,
-    pub uuid: Uuid,
-    pub actor: String,
-    pub kind: Kind,
-    pub org: String,
-    pub oat: String,
-    pub ort: String,
-    pub access_expires_at: DateTime<Utc>,
+    pub identity: Identity,
     pub expires_at: DateTime<Utc>,
-    pub checked_at: DateTime<Utc>,
 }
 impl Session {
-    pub fn identity(&self) -> Identity {
-        Identity { uuid: self.uuid, id: self.actor.clone(), kind: self.kind, org: self.org.clone() }
-    }
     pub fn public(&self, state: &AppState) -> Value {
-        json!({"context_id":self.id_hash,"id":self.actor,"uuid":self.uuid,"kind":self.kind,"app":state.cfg.origin,"expires_at":self.expires_at,"expires_at_unix":self.expires_at.timestamp()})
+        let me = &self.identity;
+        json!({"context_id":self.id_hash,"id":me.id,"uuid":me.uuid,"kind":me.kind,"app":state.cfg.origin,"expires_at":self.expires_at,"expires_at_unix":self.expires_at.timestamp()})
     }
 }
 pub fn routes() -> Router<AppState> {
@@ -100,6 +98,9 @@ pub fn renew_cookies(
 
 fn max_age(expires: DateTime<Utc>) -> i64 {
     (expires - Utc::now()).num_seconds().max(0)
+}
+fn unauthenticated() -> ApiError {
+    ApiError::unauthorized("unauthenticated", "log in")
 }
 fn expired() -> ApiError {
     ApiError::unauthorized("session_expired", "this session expired or was revoked; log in again")
@@ -225,7 +226,7 @@ async fn complete_callback(
     let secret =
         open(state, code, Some(landing), cli, if cli { None } else { Some(&landing.group) }, Some(Kind::Carbon))
             .await?;
-    let s = load(state, &secret).await?.ok_or_else(expired)?;
+    let s = load(state, &secret).await?;
     let done = cookie(state, LOGIN_COOKIE, "", "/api/auth", 0);
     if let Some(port) = landing.cli {
         let handoff = URL_SAFE_NO_PAD.encode(crypto::random::<32>());
@@ -300,7 +301,7 @@ async fn exchange(
             return Err(ApiError::bad_request("invalid_exchange", "provide one short-lived token or CLI handoff code"));
         }
     };
-    let s = load(&state, &secret).await?.ok_or_else(expired)?;
+    let s = load(&state, &secret).await?;
     let mut response = s.public(&state);
     if let Some(group) = browser_group {
         return Ok((
@@ -325,156 +326,200 @@ async fn open(
 ) -> Result<String, ApiError> {
     let login_hash =
         sha256_hex(&format!("accounts:{}:{credential}", landing.map(|l| l.nonce.as_str()).unwrap_or("slt")));
-    let secret = crypto::hmac_sha256_hex(&state.cfg.key, format!("accounts-session:{cli}:{login_hash}").as_bytes());
+    let derive = |what: &str| crypto::hmac_sha256_hex(&state.cfg.key, format!("{what}:{login_hash}").as_bytes());
+    let secret = derive(&format!("accounts-session:{cli}"));
     let secret = if cli { format!("{CLI_PREFIX}{secret}") } else { secret };
     let id_hash = sha256_hex(&secret);
-    let mut tx = state.store.pg.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))").bind(&login_hash).execute(&mut *tx).await?;
-    let receipt: Option<(String, DateTime<Utc>)> =
-        sqlx::query_as("SELECT id_hash,created_at FROM account_login_receipts WHERE login_hash=$1")
+    let group = group.map(sha256_hex);
+    // Whether this sign-in already finished here. Only the sealed browser landing can recover a
+    // callback response; an SLT stays single-use.
+    let finished = async || {
+        let sql = "SELECT r.id_hash=$2 AND r.created_at>now()-interval '2 minutes' AND EXISTS (SELECT 1 FROM account_sessions s WHERE s.id_hash=$2 AND s.browser_group IS NOT DISTINCT FROM $3 AND s.expires_at>now()) FROM account_login_receipts r WHERE r.login_hash=$1";
+        let ours: Option<bool> = sqlx::query_scalar(sql)
             .bind(&login_hash)
-            .fetch_optional(&mut *tx)
+            .bind(&id_hash)
+            .bind(&group)
+            .fetch_optional(&state.store.pg)
             .await?;
-    if let Some((id, at)) = receipt {
-        // Only the sealed browser landing can recover a callback response. An SLT stays single-use.
-        if landing.is_none() || id != id_hash || Utc::now() - at >= TimeDelta::minutes(2) {
-            return Err(expired());
+        match ours {
+            Some(ours) if !ours || landing.is_none() => Err(expired()),
+            ours => Ok(ours.is_some()),
         }
-        let matched:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM account_sessions WHERE id_hash=$1 AND browser_group IS NOT DISTINCT FROM $2 AND expires_at>now())").bind(&id).bind(group.map(sha256_hex)).fetch_one(&mut *tx).await?;
-        return if matched { Ok(secret) } else { Err(expired()) };
+    };
+    if finished().await? {
+        return Ok(secret);
     }
-    let tokens = if let Some(landing) = landing {
-        state.accounts.code(credential, &callback_url(state), &landing.verifier).await
-    } else {
-        state.accounts.exchange(credential).await
+    // Whoever retries a sign-in presents the same credential, so its key is derived from that and
+    // needs no row: Accounts replays the first exchange instead of refusing a spent grant.
+    let (key, asked) = (derive("accounts-exchange"), Utc::now());
+    let accept = |account: &Account| kind.is_none_or(|kind| kind == account.kind);
+    let tokens = match landing {
+        Some(landing) => state.accounts.code(credential, &callback_url(state), &landing.verifier, &key, accept).await,
+        None => state.accounts.exchange(credential, &key, accept).await,
     }
-    .map_err(|e| {
-        if e.is_invalid_grant() {
+    .map_err(|e| match e {
+        AccountsError::Refused { code } if code == "invalid_grant" || code.starts_with("exchange_") => {
             ApiError::unauthorized("invalid_slt", "Silicon Accounts refused the expired or already used login token")
-        } else {
-            e.into()
         }
-    })?;
-    if kind.is_some_and(|kind| kind != tokens.account.kind) {
-        let _ = state.accounts.revoke(&tokens.ort).await;
-        return Err(ApiError::unauthorized(
+        AccountsError::Rejected => ApiError::unauthorized(
             "identity_kind_mismatch",
-            "Silicon Accounts returned a different account kind",
-        ));
-    }
-    sqlx::query("INSERT INTO account_owners (uuid,namespace,actor,kind) VALUES ($1,$2,$3,$4) ON CONFLICT (uuid) DO UPDATE SET actor=EXCLUDED.actor,kind=EXCLUDED.kind,active=true,updated_at=now()")
-        .bind(tokens.account.uuid).bind(tokens.account.uuid.to_string()).bind(&tokens.account.id).bind(tokens.account.kind.as_str()).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO account_sessions (id_hash,account_uuid,actor,kind,access_token_enc,refresh_token_enc,access_expires_at,expires_at,browser_group,secret_enc,world) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
-        .bind(&id_hash).bind(tokens.account.uuid).bind(&tokens.account.id).bind(tokens.account.kind.as_str()).bind(crypto::seal(&state.cfg.key,&tokens.oat)).bind(crypto::seal(&state.cfg.key,&tokens.ort)).bind(tokens.access_expires_at).bind(tokens.expires_at).bind(group.map(sha256_hex)).bind(crypto::seal(&state.cfg.key,&secret)).bind(&state.accounts.world).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO account_login_receipts (login_hash,id_hash) VALUES ($1,$2)")
-        .bind(login_hash)
-        .bind(&id_hash)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    crate::notifications::engine::changed();
-    Ok(secret)
-}
-fn decode(state: &AppState, row: PgRow) -> Option<Session> {
-    let actor: String = row.get("current_actor");
-    let kind = Kind::of(&actor)?;
-    Some(Session {
-        id_hash: row.get("id_hash"),
-        uuid: row.get("account_uuid"),
-        actor,
-        kind,
-        org: row.get("namespace"),
-        oat: crypto::open(&state.cfg.key, &row.get::<String, _>("access_token_enc"))?,
-        ort: crypto::open(&state.cfg.key, &row.get::<String, _>("refresh_token_enc"))?,
-        access_expires_at: row.get("access_expires_at"),
-        expires_at: row.get("expires_at"),
-        checked_at: row.get("checked_at"),
-    })
-}
-pub async fn load(state: &AppState, secret: &str) -> Result<Option<Session>, ApiError> {
-    let id = sha256_hex(secret);
-    let query = format!(
-        "SELECT {COLUMNS} FROM account_sessions s JOIN account_owners o ON o.uuid=s.account_uuid AND o.active WHERE s.id_hash=$1 AND s.world=$2"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(query))
-        .bind(&id)
-        .bind(&state.accounts.world)
-        .fetch_optional(&state.store.pg)
-        .await?;
-    let Some(s) = row.and_then(|r| decode(state, r)) else { return Ok(None) };
-    if s.expires_at <= Utc::now() {
-        return Err(expired());
-    }
-    if s.access_expires_at - Utc::now() >= MARGIN && Utc::now() - s.checked_at < MARGIN {
-        return Ok(Some(s));
-    }
+            "Silicon Accounts returned an account this sign-in does not accept",
+        ),
+        e => e.into(),
+    })?;
+    let account = &tokens.account;
     let mut tx = state.store.pg.begin().await?;
-    let query = format!(
-        "SELECT {COLUMNS} FROM account_sessions s JOIN account_owners o ON o.uuid=s.account_uuid AND o.active WHERE s.id_hash=$1 AND s.world=$2 FOR UPDATE OF s"
-    );
-    let row =
-        sqlx::query(sqlx::AssertSqlSafe(query)).bind(&id).bind(&state.accounts.world).fetch_optional(&mut *tx).await?;
-    let mut current = row.and_then(|r| decode(state, r)).ok_or_else(expired)?;
-    if current.expires_at <= Utc::now() {
-        return Err(expired());
-    }
-    if current.access_expires_at - Utc::now() < MARGIN {
-        match state.accounts.refresh(&current.ort).await {
-            Ok(tokens) => {
-                if tokens.account.uuid != current.uuid || tokens.account.kind != current.kind {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "accounts_inconsistent",
-                        "Silicon Accounts returned a different account during refresh",
-                    ));
-                }
-                save_tokens(state, &mut tx, &current.id_hash, &tokens).await?;
-                current.actor = tokens.account.id;
-                current.oat = tokens.oat;
-                current.ort = tokens.ort;
-                current.access_expires_at = tokens.access_expires_at;
-                current.expires_at = tokens.expires_at;
-                current.checked_at = Utc::now();
-            }
-            Err(e) if e.is_invalid_grant() => {
-                sqlx::query("DELETE FROM account_sessions WHERE id_hash=$1").bind(&id).execute(&mut *tx).await?;
-                tx.commit().await?;
-                return Err(expired());
-            }
-            Err(e) => return Err(e.into()),
-        }
-    } else if Utc::now() - current.checked_at >= MARGIN {
-        let proof = state.accounts.introspect(&current.oat).await?;
-        if !proof.active {
-            sqlx::query("DELETE FROM account_sessions WHERE id_hash=$1").bind(&id).execute(&mut *tx).await?;
-            tx.commit().await?;
-            return Err(expired());
-        }
-        if proof.sub != Some(current.uuid) || proof.kind != Some(current.kind) {
-            return Err(ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "accounts_inconsistent",
-                "Silicon Accounts returned a different token owner",
-            ));
-        }
-        sqlx::query("UPDATE account_sessions SET checked_at=now() WHERE id_hash=$1")
-            .bind(&id)
+    let receipt =
+        sqlx::query("INSERT INTO account_login_receipts (login_hash,id_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+            .bind(&login_hash)
+            .bind(&id_hash)
             .execute(&mut *tx)
             .await?;
-        current.checked_at = Utc::now();
+    if receipt.rows_affected() == 0 {
+        // The same sign-in, sent twice, finished first with these same tokens.
+        tx.rollback().await?;
+        return finished().await?.then_some(secret).ok_or_else(expired);
     }
+    sqlx::query("INSERT INTO account_owners (uuid,namespace,actor,kind) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+        .bind(account.uuid)
+        .bind(account.uuid.to_string())
+        .bind(&account.id)
+        .bind(account.kind.as_str())
+        .execute(&mut *tx)
+        .await?;
+    let revived = sqlx::query("UPDATE account_owners SET active=true WHERE uuid=$1 AND NOT active")
+        .bind(account.uuid)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    let renamed = rename(&mut tx, account.uuid, &account.id, asked).await?;
+    sqlx::query("INSERT INTO account_sessions (id_hash,account_uuid,actor,kind,access_token_enc,refresh_token_enc,access_expires_at,expires_at,browser_group,secret_enc,world) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+        .bind(&id_hash).bind(account.uuid).bind(&account.id).bind(account.kind.as_str()).bind(crypto::seal(&state.cfg.key,&tokens.oat)).bind(crypto::seal(&state.cfg.key,&tokens.ort)).bind(tokens.access_expires_at).bind(tokens.expires_at).bind(&group).bind(crypto::seal(&state.cfg.key,&secret)).bind(&state.accounts.world).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Some(current))
+    if revived || renamed {
+        state.accounts.forget(account.uuid);
+        engine::changed();
+    }
+    Ok(secret)
 }
-async fn save_tokens(state: &AppState, tx: &mut PgConnection, id: &str, tokens: &Tokens) -> Result<(), ApiError> {
-    sqlx::query("UPDATE account_sessions SET actor=$2,access_token_enc=$3,refresh_token_enc=$4,access_expires_at=$5,expires_at=$6,checked_at=now() WHERE id_hash=$1")
-        .bind(id).bind(&tokens.account.id).bind(crypto::seal(&state.cfg.key,&tokens.oat)).bind(crypto::seal(&state.cfg.key,&tokens.ort)).bind(tokens.access_expires_at).bind(tokens.expires_at).execute(&mut *tx).await?;
-    sqlx::query("UPDATE account_owners SET actor=$2,updated_at=now() WHERE uuid=$1")
-        .bind(tokens.account.uuid)
-        .bind(&tokens.account.id)
-        .execute(tx)
+/// The session behind a secret, from memory while it is trusted.
+///
+/// Worst-case staleness: logout, refresh, sign-out notices and account changes handled by this
+/// process apply at once. A sign-out at Accounts whose notice never came, or a change made by the
+/// other backend while a deploy hands over, is seen within `MARGIN` (60 s) of the last check: the
+/// promise sessions already had, because the cached answer ends when that check does.
+pub async fn load(state: &AppState, secret: &str) -> Result<Session, ApiError> {
+    let id = sha256_hex(secret);
+    state.accounts.sessions.get(&id, || settle(state.clone(), id.clone())).await
+}
+#[derive(sqlx::FromRow)]
+struct Stored {
+    uuid: Uuid,
+    actor: String,
+    namespace: String,
+    access_token_enc: String,
+    refresh_token_enc: String,
+    access_expires_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    checked_at: DateTime<Utc>,
+}
+/// Refreshes or checks the session until its row needs neither. Every step is one compare-and-swap
+/// on what was read, so whoever loses a race, to another process, a logout or a notice, reads again.
+async fn settle(state: AppState, id: String) -> Answer<Session> {
+    for _ in 0..8 {
+        let sql = "SELECT o.uuid,o.actor,o.namespace,s.access_token_enc,s.refresh_token_enc,s.access_expires_at,s.expires_at,s.checked_at FROM account_sessions s JOIN account_owners o ON o.uuid=s.account_uuid AND o.active WHERE s.id_hash=$1 AND s.world=$2";
+        let row: Option<Stored> =
+            sqlx::query_as(sql).bind(&id).bind(&state.accounts.world).fetch_optional(&state.store.pg).await?;
+        let s = row.ok_or_else(unauthenticated)?;
+        let now = Utc::now();
+        if s.expires_at <= now {
+            return Err(expired());
+        }
+        // In a sign-in's last minutes its access token ends with it, and no refresh can extend that.
+        let last = s.expires_at - s.access_expires_at < MARGIN;
+        if s.access_expires_at - now < MARGIN && !last {
+            refresh(&state, &id, &s).await?;
+        } else if now - s.checked_at >= MARGIN {
+            check(&state, &id, &s).await?;
+        } else {
+            let kind = Kind::of(&s.actor).ok_or_else(unauthenticated)?;
+            let end = if last { s.expires_at } else { s.access_expires_at - MARGIN };
+            let trusted = ((s.checked_at + MARGIN).min(end) - now).to_std().unwrap_or_default();
+            let identity = Identity { uuid: s.uuid, id: s.actor, kind, org: s.namespace };
+            return Ok((Session { id_hash: id, identity, expires_at: s.expires_at }, Instant::now() + trusted));
+        }
+    }
+    Err(AccountsError::Unavailable("this session is being renewed; retry shortly".into()).into())
+}
+fn unseal(state: &AppState, sealed: &str) -> Result<String, ApiError> {
+    crypto::open(&state.cfg.key, sealed).ok_or_else(unauthenticated)
+}
+/// One rotation of the refresh token. Its key is committed before anything is sent, so after a lost
+/// reply, a crash or beside another process everyone repeats the same operation and is answered
+/// with the same tokens; a spent token under any other key would revoke the whole sign-in.
+async fn refresh(state: &AppState, id: &str, s: &Stored) -> Result<(), ApiError> {
+    let sql = "UPDATE account_sessions SET refresh_key=COALESCE(refresh_key,$3),refresh_started_at=COALESCE(refresh_started_at,now()) WHERE id_hash=$1 AND refresh_token_enc=$2 RETURNING refresh_key,refresh_started_at";
+    let operation: Option<(String, DateTime<Utc>)> = sqlx::query_as(sql)
+        .bind(id)
+        .bind(&s.refresh_token_enc)
+        .bind(Uuid::new_v4().to_string())
+        .fetch_optional(&state.store.pg)
+        .await?;
+    let Some((key, started)) = operation else { return Ok(()) };
+    let asked = Utc::now();
+    let token = unseal(state, &s.refresh_token_enc)?;
+    let same = |account: &Account| account.uuid == s.uuid && Kind::of(&s.actor) == Some(account.kind);
+    match state.accounts.refresh(&token, &key, same).await {
+        Ok(tokens) => {
+            let mut tx = state.store.pg.begin().await?;
+            // A sign-out notice that arrived meanwhile reset `checked_at`; it still wants its check.
+            let saved = sqlx::query("UPDATE account_sessions SET access_token_enc=$3,refresh_token_enc=$4,access_expires_at=$5,expires_at=$6,checked_at=CASE WHEN checked_at=$7 THEN $8 ELSE checked_at END,refresh_key=NULL,refresh_started_at=NULL WHERE id_hash=$1 AND refresh_key=$2")
+                .bind(id).bind(&key).bind(crypto::seal(&state.cfg.key,&tokens.oat)).bind(crypto::seal(&state.cfg.key,&tokens.ort)).bind(tokens.access_expires_at).bind(tokens.expires_at).bind(s.checked_at).bind(asked).execute(&mut *tx).await?;
+            // Signed out, or saved by another process: a late reply changes nothing.
+            if saved.rows_affected() == 0 {
+                return Ok(());
+            }
+            let renamed = rename(&mut tx, s.uuid, &tokens.account.id, started).await?;
+            tx.commit().await?;
+            if renamed {
+                state.accounts.forget(s.uuid);
+                engine::changed();
+            }
+            Ok(())
+        }
+        // The last two mean a successor exists. If another process saved it, this row has moved on
+        // and is read again; if nobody did, only a new sign-in helps.
+        Err(AccountsError::Refused { code })
+            if matches!(code.as_str(), "invalid_grant" | "refresh_superseded" | "refresh_result_unavailable") =>
+        {
+            let gone = sqlx::query("DELETE FROM account_sessions WHERE id_hash=$1 AND refresh_key=$2");
+            ended(gone.bind(id).bind(&key).execute(&state.store.pg).await?.rows_affected())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+/// Asks Accounts whether the sign-in is still live.
+async fn check(state: &AppState, id: &str, s: &Stored) -> Result<(), ApiError> {
+    let asked = Utc::now();
+    let proof = state.accounts.introspect(&unseal(state, &s.access_token_enc)?).await?;
+    if !proof.active {
+        let gone = sqlx::query("DELETE FROM account_sessions WHERE id_hash=$1 AND access_token_enc=$2");
+        return ended(gone.bind(id).bind(&s.access_token_enc).execute(&state.store.pg).await?.rows_affected());
+    }
+    if proof.sub != Some(s.uuid) || proof.kind != Kind::of(&s.actor) {
+        return Err(AccountsError::Rejected.into());
+    }
+    sqlx::query("UPDATE account_sessions SET checked_at=$3 WHERE id_hash=$1 AND checked_at=$2")
+        .bind(id)
+        .bind(s.checked_at)
+        .bind(asked)
+        .execute(&state.store.pg)
         .await?;
     Ok(())
+}
+fn ended(rows: u64) -> Result<(), ApiError> {
+    if rows == 0 { Ok(()) } else { Err(expired()) }
 }
 pub fn guard_context(headers: &HeaderMap, secret: &str) -> Result<(), ApiError> {
     if headers.get("x-spacestation-context").and_then(|v| v.to_str().ok()) != Some(sha256_hex(secret).as_str()) {
@@ -499,11 +544,13 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
         if cli.is_none() {
             guard_context(&headers, &secret)?;
         }
+        let id = sha256_hex(&secret);
         let token: Option<String> =
             sqlx::query_scalar("DELETE FROM account_sessions WHERE id_hash=$1 RETURNING refresh_token_enc")
-                .bind(sha256_hex(&secret))
+                .bind(&id)
                 .fetch_optional(&state.store.pg)
                 .await?;
+        state.accounts.sessions.forget(&id);
         if let Some(token) = token.and_then(|t| crypto::open(&state.cfg.key, &t)) {
             let state = state.clone();
             tokio::spawn(async move {
@@ -542,6 +589,6 @@ async fn select_context(
     // after the previously selected session expired or was revoked.
     let secret:Option<String>=sqlx::query_scalar("SELECT secret_enc FROM account_sessions WHERE id_hash=$1 AND browser_group=$2 AND world=$3 AND expires_at>now()").bind(&body.context_id).bind(sha256_hex(&group(&headers))).bind(&state.accounts.world).fetch_optional(&state.store.pg).await?;
     let secret = secret.and_then(|s| crypto::open(&state.cfg.key, &s)).ok_or_else(expired)?;
-    let s = load(&state, &secret).await?.ok_or_else(expired)?;
+    let s = load(&state, &secret).await?;
     Ok(([cookie(&state, COOKIE, &secret, "/", max_age(s.expires_at))], StatusCode::NO_CONTENT).into_response())
 }

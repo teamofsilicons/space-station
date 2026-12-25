@@ -30,7 +30,7 @@ export function durationMs(s: unknown): number | null {
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
-const ACTOR = /^@(c:[a-z0-9_-]{3,30}|si:[a-z0-9_-]{3,50})$/;
+const ACTOR = /^@(?:c|si):[a-z0-9_-]{3,30}(?:\.[a-z0-9_-]{3,30})?$/;
 
 /** `body` is set only when `errors` is empty. */
 export function parseDefinition(text: string): { body: Body | null; errors: string[] } {

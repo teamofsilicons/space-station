@@ -1,8 +1,9 @@
 //! Signed Silicon Accounts updates. Sign-out notices recheck each session independently.
-use super::Kind;
+use super::{Kind, rename};
 use crate::{
     crypto,
     http::{ApiError, AppState},
+    notifications::engine,
 };
 use axum::{
     Router,
@@ -64,17 +65,16 @@ async fn receive(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
     if inserted.rows_affected() == 0 {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if let Some(uuid) = event.data["uuid"].as_str().and_then(|v| Uuid::parse_str(v).ok()) {
+    let uuid = event.data["uuid"].as_str().and_then(|v| Uuid::parse_str(v).ok());
+    // Did notifications change hands? Only then is the engine rebuilt: with thousands of accounts,
+    // profile edits and sign-outs arrive all the time.
+    let mut moved = false;
+    if let Some(uuid) = uuid {
         match event.kind.as_str() {
             "account.id_changed" | "account.updated" => {
                 let id = event.data["new_id"].as_str().or(event.data["account"]["id"].as_str());
                 if let Some(id) = id.filter(|v| Kind::of(v).is_some()) {
-                    sqlx::query("UPDATE account_owners SET actor=$2,updated_at=$3 WHERE uuid=$1 AND updated_at<$3")
-                        .bind(uuid)
-                        .bind(id)
-                        .bind(event.occurred_at)
-                        .execute(&mut *tx)
-                        .await?;
+                    moved = rename(&mut tx, uuid, id, event.occurred_at).await?;
                 }
             }
             "membership.signed_out" => {
@@ -91,17 +91,22 @@ async fn receive(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
                     .bind(event.occurred_at)
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query("UPDATE account_owners SET active=false,updated_at=$2 WHERE uuid=$1 AND updated_at<=$2")
-                    .bind(uuid)
-                    .bind(event.occurred_at)
-                    .execute(&mut *tx)
-                    .await?;
+                let removed = "UPDATE account_owners SET active=false,updated_at=$2 WHERE uuid=$1 AND updated_at<=$2";
+                let removed = sqlx::query(removed).bind(uuid).bind(event.occurred_at).execute(&mut *tx).await?;
+                moved = removed.rows_affected() > 0;
             }
             _ => {}
         }
     }
     tx.commit().await?;
-    crate::notifications::engine::changed();
+    if let Some(uuid) = uuid {
+        state.accounts.forget(uuid);
+    }
+    if moved {
+        // A removed account's table keys stop taking records now, not when they are next looked up.
+        state.keys.forget_if(|_| true);
+        engine::changed();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 fn invalid() -> ApiError {

@@ -23,9 +23,13 @@ pub const TRIGGER_TIMEOUT_MS: u64 = 10_000;
 pub const WINDOW_IDLE_MS: u64 = 600_000;
 /// A fresh cursor counter starts this far above the highest cursor ClickHouse knows.
 pub const CURSOR_BOOT_SHIFT: u64 = 10_000;
-/// The daemon truncates a fully acked spool once it is bigger than this.
-pub const SPOOL_TRUNCATE_BYTES: u64 = 64 * 1024 * 1024;
-/// Records waiting in the library before they reach the daemon socket.
+/// Descriptions of the sender in one frame, and the size of one.
+pub const CONTEXTS_MAX: usize = 64;
+pub const CONTEXT_MAX: usize = 16 * 1024;
+/// A recorder starts a new spool file once its own is bigger than this; a file goes when all of it
+/// is acked.
+pub const SPOOL_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Records the library keeps in memory while the disk refuses them.
 pub const QUEUE_CAPACITY: usize = 10_000;
 /// Space window names are "under 20 characters".
 pub const WINDOW_NAME_MAX: usize = 19;

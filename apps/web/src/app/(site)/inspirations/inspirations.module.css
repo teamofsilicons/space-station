@@ -1,0 +1,16 @@
+.page { display: grid; gap: var(--space-stage); max-width: calc(var(--page-max) + 2 * var(--gutter)); margin-inline: auto; padding: var(--space-screen) var(--gutter) var(--space-stage); }
+.head { display: grid; gap: var(--space-block); }
+.head h1 { max-width: 10em; font: var(--display); font-size: var(--hero-size); line-height: 1.04; letter-spacing: -.038em; text-wrap: balance; }
+.head p { max-width: 30em; color: var(--text-secondary); font-size: var(--lede-size); line-height: var(--leading-read); text-wrap: pretty; }
+.ideas { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--space-stage); counter-reset: idea; }
+.ideas li { position: relative; display: grid; align-content: start; gap: var(--space-related); padding: var(--space-page) 0 calc(var(--space-page) + var(--space-inset)) var(--space-stage); border-top: 1px solid var(--border); counter-increment: idea; }
+.ideas li::before { position: absolute; top: var(--space-page); left: 0; color: var(--accent-ink); font: var(--h1); letter-spacing: var(--h1-tracking); font-variant-numeric: tabular-nums; content: counter(idea); }
+.ideas h2 { font: var(--h1); letter-spacing: var(--h1-tracking); }
+.ideas p { max-width: 32em; color: var(--text-secondary); line-height: var(--leading-read); text-wrap: pretty; }
+.ideas .source { margin-top: var(--space-related); color: var(--text-muted); font: var(--small); }
+@media (width < 48rem) {
+  .page { gap: calc(var(--space-page) + var(--space-inset)); padding-top: var(--space-stage); }
+  .ideas { grid-template-columns: minmax(0, 1fr); }
+  .ideas li { padding: var(--space-block) 0 var(--space-page) calc(var(--space-page) + var(--space-related)); }
+  .ideas li::before { top: var(--space-block); }
+}

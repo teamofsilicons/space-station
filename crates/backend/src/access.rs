@@ -1,15 +1,13 @@
 //! Account-owned visibility and legacy access-list serialization. Historical lists remain
 //! readable, while notification delivery matches only an explicit Carbon or Silicon handle.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::Value;
 
 use crate::accounts::{CACHE_TTL, Identity, Kind};
+use crate::cache;
 use crate::http::{ApiError, AppState};
-use crate::lock;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Entry<'a> {
@@ -70,29 +68,21 @@ pub fn list(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
-/// (org, actor) → visible table ids, and when they were read.
-#[derive(Default)]
-pub struct Cache(Mutex<HashMap<(String, String), Visible>>);
+/// Account → its table ids, sorted.
+pub type Cache = cache::Cache<Vec<String>>;
 
-type Visible = (Vec<String>, Instant);
-
-/// The account's tables this identity may read, sorted; one Postgres read per identity per minute.
+/// The account's tables this identity may read, sorted; one Postgres read per account per minute.
 pub async fn visible_tables(state: &AppState, identity: &Identity) -> Result<Vec<String>, ApiError> {
-    let key = (identity.org.clone(), identity.id.clone());
-    if let Some((tables, at)) = lock(&state.visible.0).get(&key)
-        && at.elapsed() < CACHE_TTL
-    {
-        return Ok(tables.clone());
-    }
-    let tables: Vec<String> = sqlx::query_scalar("SELECT id FROM tables WHERE org = $1 ORDER BY id")
-        .bind(&identity.org)
-        .fetch_all(&state.store.pg)
-        .await?;
-    lock(&state.visible.0).insert(key, (tables.clone(), Instant::now()));
-    Ok(tables)
+    let (pg, org) = (state.store.pg.clone(), identity.org.clone());
+    let load = || async move {
+        let until = Instant::now() + CACHE_TTL;
+        let sql = "SELECT id FROM tables WHERE org = $1 ORDER BY id";
+        Ok((sqlx::query_scalar(sql).bind(&org).fetch_all(&pg).await?, until))
+    };
+    state.visible.get(&identity.org, load).await
 }
 
 /// A table was created or its access changed: the account's cached visibility is stale.
 pub fn forget(state: &AppState, org: &str) {
-    lock(&state.visible.0).retain(|(o, _), _| o != org);
+    state.visible.forget(org);
 }

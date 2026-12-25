@@ -1,4 +1,4 @@
-//! Shared filesystem privacy for the daemon and the CLI credential store.
+//! What the daemon, the recorder and the CLI's credential store ask of the filesystem.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -20,6 +20,48 @@ pub fn open_private(path: &Path, options: &mut OpenOptions) -> io::Result<File> 
     let file = options.open(path)?;
     private(path, false)?;
     Ok(file)
+}
+
+/// Take the exclusive OS lock on `path`: `None` when somebody else holds it. It is released when
+/// the file is dropped or the process dies.
+pub(crate) fn try_lock(path: &Path) -> io::Result<Option<File>> {
+    let file = open_private(path, OpenOptions::new().write(true).create(true).truncate(false))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// The size of the disk that holds `path`, and what this user may still write to it, in bytes.
+#[cfg(unix)]
+pub(crate) fn disk(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path is terminated, and the struct is read only after the call says it filled it.
+    let disk = unsafe { (libc::statvfs(path.as_ptr(), disk.as_mut_ptr()) == 0).then(|| disk.assume_init())? };
+    // The widths of these differ between systems.
+    #[allow(clippy::unnecessary_cast)]
+    let (block, blocks, free) = (disk.f_frsize as u64, disk.f_blocks as u64, disk.f_bavail as u64);
+    Some((blocks * block, free * block))
+}
+
+#[cfg(windows)]
+pub(crate) fn disk(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: the path is terminated, and both results outlive the call.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            &mut total,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some((total, free))
 }
 
 #[cfg(unix)]

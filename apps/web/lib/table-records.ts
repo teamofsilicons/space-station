@@ -1,74 +1,21 @@
-import { api, TABLE_ID, type Table } from "./api";
+// Reading a table's records newest first: pages below a cursor, so what arrives meanwhile never
+// shifts them, optionally only those matching a SQL condition.
+import { api, TABLE_ID } from "./api";
 
 export type TableRecord = {
   cursor: string;
   record_id: string;
   event_ts_ms: string;
   registered_ts_ms: string;
-  metadata: unknown;
+  metadata: Record<string, unknown>;
   record: unknown;
 };
-type Query<T> = { rows: T[] };
-export type Snapshot = {
-  table: Table;
-  cursor: string;
-  count: number;
-  openedAt: Date;
-};
-const integer = (value: string) => {
-  if (!/^\d+$/.test(value)) throw Error("Invalid record cursor.");
-  return value;
-};
-const tableName = (id: string) => {
-  if (!TABLE_ID.test(id)) throw Error("Invalid table name.");
-  return `\`${id}\``;
-};
 
-export async function openSnapshot(id: string): Promise<Snapshot> {
-  const table = tableName(id);
-  const openedAt = new Date();
-  const [tables, result] = await Promise.all([
-    api<Table[]>(`/tables?retired=all`),
-    api<Query<{ last: string; count: string }>>(`/query`, "POST", {
-      sql: `SELECT toString(max(cursor)) AS last, toString(count()) AS count FROM ${table}`,
-    }),
-  ]);
-  const details = tables.find((t) => t.id === id);
-  if (!details)
-    throw Error("This table does not exist or you no longer have access.");
-  const row = result.rows[0];
-  if (!row) throw Error("The table snapshot could not be loaded.");
-  return {
-    table: details,
-    cursor: integer(row.last),
-    count: Number(integer(row.count)),
-    openedAt,
-  };
-}
-
-export function pageQuery(
-  id: string,
-  snapshot: string,
-  before: string | undefined,
-  limit: number,
-) {
-  if (!Number.isInteger(limit) || limit < 1 || limit > 100)
-    throw Error("Invalid page size.");
-  return {
-    sql: `SELECT cursor, record_id, event_ts_ms, registered_ts_ms, metadata, record FROM ${tableName(id)} WHERE cursor <= ${integer(snapshot)}${before === undefined ? "" : ` AND cursor < ${integer(before)}`} ORDER BY cursor DESC LIMIT ${limit}`,
-  };
-}
-
-export async function loadRecordPage(
-  id: string,
-  snapshot: string,
-  before: string | undefined,
-  limit: number,
-) {
-  const result = await api<Query<TableRecord>>(
-    `/query`,
-    "POST",
-    pageQuery(id, snapshot, before, limit),
-  );
-  return result.rows;
+/** Up to `limit` records below `before` (the newest when undefined). */
+export async function recordsBefore(table: string, before: string | undefined, limit: number, where = "") {
+  if (!TABLE_ID.test(table)) throw Error("Invalid table name.");
+  if (before !== undefined && !/^\d+$/.test(before)) throw Error("Invalid record cursor.");
+  const conditions = [before && `cursor < ${before}`, where.trim() && `(${where.trim()}\n)`].filter(Boolean);
+  const sql = `SELECT cursor, record_id, event_ts_ms, registered_ts_ms, metadata, record FROM \`${table}\`${conditions.length ? ` WHERE ${conditions.join(" AND ")}` : ""} ORDER BY cursor DESC LIMIT ${limit}`;
+  return (await api<{ rows: TableRecord[] }>("/query", "POST", { sql })).rows;
 }

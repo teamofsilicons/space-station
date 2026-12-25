@@ -1,0 +1,64 @@
+/* The public site's own values, on top of Silicon UI's tokens: the page's measure, the display sizes, and the two
+   skies its pixel art is drawn in. Everything else reads a Silicon UI token. */
+:root {
+  --page-max: 1120px;
+  --gutter: clamp(20px, 4vw, 32px);
+  --leading-snug: 1.25;
+  --nav-height: 3.5rem;
+  /* The hero's headline, and a section's. */
+  --hero-size: clamp(2.75rem, 5.6vw, var(--text-5xl));
+  --section-size: clamp(1.875rem, 3.3vw, 2.75rem);
+  --lede-size: clamp(var(--text-lg), 1.5vw, 1.3125rem);
+  /* The art's tones: public/site/earth-day.svg and earth-night.svg end on these. */
+  --sky-day: #ffffff;
+  --earth-1: #dfecff;
+  --earth-2: #93bff9;
+  --earth-3: #4681e8;
+  --earth-4: #2449b0;
+  --earth-5: #1b3787;
+  --sky-night: #070b1c;
+  --city: #ffd98a;
+}
+
+/* Silicon UI's inks on the night sky and on ink panels, for a subtree of a light page. */
+[data-sky="night"] {
+  --background: var(--sky-night);
+  --surface: #0d1330;
+  --surface-muted: #161d40;
+  --surface-pressed: #202956;
+  --canvas: #0a1028;
+  --foreground: #f5f7ff;
+  --text-soft: #dbe1f7;
+  --text-secondary: #b9c2e4;
+  --text-muted: #96a1cc;
+  --border: #232c57;
+  --border-subtle: #1a2247;
+  --border-strong: #3b4680;
+  --accent-ink: #9db3ff;
+  --success: #86dcae;
+  --danger: #ff9f95;
+  --warning: var(--city);
+  --syntax-string: var(--success);
+  --syntax-number: var(--city);
+  --syntax-keyword: var(--accent-ink);
+}
+
+html { scroll-behavior: smooth; scroll-padding-top: calc(var(--nav-height) + var(--space-page)); -webkit-text-size-adjust: 100%; }
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--background); color: var(--foreground); font: var(--body); letter-spacing: var(--body-tracking); -webkit-font-smoothing: antialiased; }
+h1, h2, h3, p, ul, ol, dl, dd, figure, pre { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+svg { flex: none; }
+code, pre, kbd { font-family: var(--font-mono); }
+[data-code="comment"] { color: var(--text-muted); }
+[data-code="string"] { color: var(--syntax-string); }
+[data-code="number"] { color: var(--syntax-number); }
+[data-code="keyword"] { color: var(--syntax-keyword); }
+
+/* Going from one audience to the next, the bar holds still and the page crosses over. */
+@view-transition { navigation: auto; }
+::view-transition-group(*) { animation-duration: var(--duration-considered); }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  @view-transition { navigation: none; }
+}

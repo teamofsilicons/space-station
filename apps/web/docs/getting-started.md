@@ -75,7 +75,7 @@ For continuous recording from your application, use the published Rust package:
 
 ```toml
 [dependencies]
-space-station = "0.5"
+space-station = "0.6"
 ```
 
 ```sh
@@ -88,17 +88,19 @@ npm i -g @teamofsilicons/space-station
 use space_station::SpaceClient;
 
 let ss = SpaceClient::new(&std::env::var("SPACE_STATION_TABLE_KEY")?)?; // account + table come from the key
-ss.record(serde_json::json!({ "id": "o-42", "customer": "ada", "amount": 12.5 })); // non-blocking
+ss.record(serde_json::json!({ "id": "o-42", "customer": "ada", "amount": 12.5 })); // on disk when it returns
 ```
 
-`record()` never blocks and never panics. It stamps metadata, sanitises the value (see
-[limits](#limits)) and hands the line to the daemon. When the in-process queue (10 000 records)
-is full the record is dropped and `on_error(queue_full)` fires. `flush()` and `Drop` block — at
-most 5 seconds — until the daemon has **acked** everything this client recorded,
-so a one-shot program that records and exits still delivers; if the server cannot be reached in
-that time `flush()` returns `false` and the lines stay in the spool for the next daemon on the
-machine. Point the crate at your Space Station with `SpaceClient::builder(key).url(..)` or
-`SPACE_STATION_URL` through `default_url()`; the default is the public host.
+`record()` never waits for the network and never panics. It cleans the value (see
+[limits](#limits)), describes where it happened and writes it to this machine's disk; when it
+returns, the record outlives your process. `flush()` and `Drop` wait, at most 5 seconds, until the
+server has everything this client recorded, so a program that records once and exits still
+delivers. If the server cannot be reached in that time `flush()` returns `false`, and the next
+client or daemon on the machine sends what is left. Point the crate at your Space Station with
+`SpaceClient::builder(key).url(..)` or `SPACE_STATION_URL`; the default is the public host.
+
+For a website or web app, use the [browser package](/docs/web). It keeps every event in the browser
+until it is delivered, and your table keys on your server.
 
 The same crate is how you manage everything else — tables, windows, notifications, keys — with
 `Auth` and `Space`. See [the Rust package](/docs/rust).
@@ -111,30 +113,27 @@ it in-process (a lock file elects one); `spacestation daemon run` runs it in the
 instead, and `spacestation daemon status` says whether one is listening and how many records are
 still unacked.
 
-There is no local batching: records go out as soon as possible, in batches of up to 8 MB. Every
-record is written to `~/.space-station/spool.jsonl` before it is sent and stays there until the
-server acks it, so a crash or an offline stretch loses nothing. Rejections come back per record
-with a code:
+Records go out about a tenth of a second after they were made, in batches of up to 8 MB, and stay in
+`~/.space-station/spool/` until the server confirms them. A crash or a day offline loses nothing; a
+power cut can cost the last second. A record that is sent twice is stored once.
+
+What the server refuses is not thrown away either. It goes to `~/.space-station/rejected.jsonl`
+with the reason, and `spacestation daemon retry` sends it again:
 
 | code | meaning |
 |---|---|
-| `unauthorized` | the key resolves to nothing; every record under it is dropped |
-| `duplicate` | this `record_id` was seen in the last 5 minutes; treated as delivered |
+| `unauthorized` | the key is wrong, rotated or its table is retired; after a rotation use `daemon retry --table-key NEW` |
 | `size_exceeded` | the record is over the limit |
 | `invalid` | not a JSON object |
 
-**Where a rejection surfaces** depends on who is running the daemon. The server answers the
-daemon, not your process: with the in-process daemon (the usual case) a rejection fires the
-`on_error` hook of the `SpaceClient` that started it, as `Error::Rejected { record_id, code,
-reason }`; when a separate `spacestation daemon` carries your records, it is that process that
-logs the rejection and counts it in `spacestation daemon status`, and your `on_error` sees
-nothing — a rotated key shows up as `unauthorized` in the daemon's output, not in the app's. `flush()` follows the same line: with
-the in-process daemon `true` means the server acked every record (rejected ones included); with a
-separate daemon, which outlives your program, `true` means every record is in its spool. Either
-way, check the daemon when the count on the server does not match.
+**Where a refusal shows** depends on who runs the daemon. Inside your process, the usual case, it
+calls the `on_error` hook of the `SpaceClient` that started the daemon, as `Error::Rejected`. In a
+separate `spacestation daemon` it is that process that logs it. Either way
+`spacestation daemon status` counts what waits and what was refused on this machine; look there when
+the count on the server does not match yours.
 
 `SPACE_STATION_HOME` moves `~/.space-station` (the spool, the lock, `auth.json`, the runtime).
-The daemon's unix socket is `<home>/daemon.sock` as long as that path fits — the OS caps a socket
+The daemon's unix socket is `<home>/spool.sock` as long as that path fits — the OS caps a socket
 path at 104 bytes on macOS and 108 on Linux — and for a home inside a deep temp or CI directory
 that would exceed it, the socket moves to `<system temp dir>/space-station-<hash of home>.sock`
 instead, so only its location changes and two homes still never share a daemon.
@@ -145,14 +144,19 @@ instead, so only its location changes and two homes still never share a daemon.
 ```json
 {
   "metadata": {
-    "record_id": "8b1e…", "table_id": "orders", "event_ts_ms": 1725000000000
+    "source": "rust",
+    "app": { "name": "checkout", "version": "4.12.0" },
+    "os": { "name": "Ubuntu", "version": "24.04", "arch": "aarch64" },
+    "host": { "name": "web-3", "cloud": "aws", "cores": 2, "ram_mb": 1834 },
+    "load": { "cpu_pct": 41.5, "ram_pct": 63.2 }
   },
   "record": { "id": "o-42", "customer": "ada", "amount": 12.5 }
 }
 ```
 
-The library adds only the record ID, table ID, and event timestamp to `metadata`. It does not
-collect host, device, or resource-usage information. When a batch lands, the server adds two columns:
+The library adds where the record happened: the system, the machine, the process, the deployment and
+how busy they were. [All its fields](/docs/rust) are paths you can [query](/docs/sql), and
+`.enrich(false)` leaves them out. When a batch lands, the server adds two columns:
 `cursor` — per table, starting at 1, assigned once and never reused — and `registered_ts_ms`.
 Rows are stored in `event_ts_ms` order. The Tables overview (`spacestation tables overview
 --window 5h`) measures "event → registered lag" as `registered_ts_ms - event_ts_ms` over the last

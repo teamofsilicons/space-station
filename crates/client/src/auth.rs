@@ -13,8 +13,8 @@ use uuid::Uuid;
 use crate::shared::secrets;
 use crate::{Error, api};
 
-/// How long the loopback listener waits for a connected browser to finish its request.
-const REDIRECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection to the loopback listener may say nothing before the next one is heard.
+const REDIRECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// What marks a session secret as a terminal's, exactly as the backend mints it.
 const SESSION: &str = "sscli-";
 
@@ -115,25 +115,34 @@ struct Minted {
 }
 
 /// Sign in a carbon through the browser using a loopback callback. The server exchanges the
-/// Accounts authorization code with PKCE and redirects a one-time handoff to this listener.
+/// Accounts authorization code with PKCE and redirects a one-time handoff to this listener. A
+/// server that cannot be reached fails this before `visit` sends anybody to it.
 /// Nothing is stored; callers persist the returned session until expiry or explicit logout.
 pub fn login(url: &str, visit: impl FnOnce(&str)) -> Result<Auth, Error> {
     let origin = api::origin(url)?;
+    let up = api::call::<serde_json::Value>(&api::agent(), &origin, "GET", "/me", None, None);
+    if let Err(e @ (Error::Transport(_) | Error::Api { status: 500.., .. })) = up {
+        return Err(e);
+    }
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let nonce = Uuid::new_v4().simple().to_string();
     visit(&format!("{origin}/api/auth/login?cli={port}&state={nonce}"));
-    let (mut stream, _) = listener.accept()?;
-    stream.set_read_timeout(Some(REDIRECT_TIMEOUT))?;
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line)?;
-    let query = line.split(' ').nth(1).and_then(|t| t.split_once('?')).map(|(_, q)| q).unwrap_or_default();
-    let outcome = match (param(query, "code"), param(query, "state")) {
-        (_, state) if state != Some(nonce.as_str()) => {
-            Err(Error::Local("the sign-in reply carried another state".into()))
+    // Browsers open connections they do not use, and anything on this machine may knock: only the
+    // reply that carries our state ends the wait.
+    let (mut stream, code) = loop {
+        let (stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(REDIRECT_TIMEOUT))?;
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let query = line.split(' ').nth(1).and_then(|t| t.split_once('?')).map(|(_, q)| q).unwrap_or_default();
+        if param(query, "state") == Some(nonce.as_str()) {
+            break (stream, param(query, "code").map(str::to_string));
         }
-        (Some(code), _) => session(&origin, json!({"code": code, "state": nonce})),
-        (None, _) => Err(Error::Local("the sign-in reply carried no one-time code".into())),
+    };
+    let outcome = match code {
+        Some(code) => session(&origin, json!({"code": code, "state": nonce})),
+        None => Err(Error::Local("the sign-in reply carried no one-time code".into())),
     };
     match &outcome {
         Ok(_) => answer(&mut stream, "Signed in", "You can close this tab and go back to the terminal."),

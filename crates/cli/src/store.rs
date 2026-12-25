@@ -21,7 +21,7 @@ pub struct Stored {
 
 /// What to say when nothing is stored.
 pub fn not_signed_in() -> Error {
-    Error::Local(format!("not signed in: {}", out::SIGN_IN))
+    Error::Api { status: 0, code: out::NOT_SIGNED_IN.into(), message: out::SIGN_IN.into() }
 }
 
 /// Whatever was last stored.

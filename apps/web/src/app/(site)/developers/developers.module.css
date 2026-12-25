@@ -1,0 +1,101 @@
+/* Type and code on white. The one picture is a strip chart of a lost signal. */
+.hero {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-block);
+  padding: var(--space-stage) max(var(--gutter), 50% - var(--page-max) / 2) 0;
+  --headline: clamp(2.75rem, 9.2vw, 7rem);
+  /* The code sits across the edge of the hero. */
+  --overhang: var(--space-screen);
+  background: linear-gradient(var(--background) 0 calc(100% - var(--overhang) * 2), var(--earth-1) 0);
+}
+.hero h1 { font: var(--display); font-size: var(--headline); line-height: .98; letter-spacing: -.045em; }
+.hero h1 span { display: inline-block; color: var(--accent); }
+.copy { display: flex; align-items: end; justify-content: space-between; gap: var(--space-page); width: 100%; }
+.copy > p { max-width: 31em; color: var(--text-secondary); font: var(--body); font-size: var(--lede-size); line-height: var(--leading-read); letter-spacing: var(--body-tracking); text-wrap: pretty; }
+.actions { --primary: var(--accent); display: flex; flex-wrap: wrap; flex: none; gap: var(--space-group); }
+.first { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-inset); width: 100%; margin-top: var(--space-page); }
+
+.section, .inner { display: grid; gap: var(--space-stage); max-width: calc(var(--page-max) + 2 * var(--gutter)); margin-inline: auto; padding: calc(var(--space-screen) + var(--space-page)) var(--gutter); }
+.rail { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: var(--space-stage); }
+.side { display: grid; align-content: start; gap: var(--space-inset); }
+.side > p { color: var(--text-secondary); line-height: var(--leading-read); text-wrap: pretty; }
+.side a, .told code, .side code { color: var(--foreground); }
+.side code, .told code { font-size: .875em; }
+
+.signal { --accent-ink: var(--earth-4); background: var(--earth-1); }
+.signal .rail { align-items: center; max-width: calc(var(--page-max) + 2 * var(--gutter)); margin-inline: auto; padding: calc(var(--space-screen) + var(--space-page)) var(--gutter); }
+.signal :is(.side > p) { color: var(--text-soft); }
+.strip {
+  --out: calc(100% / 3);
+  position: relative;
+  display: grid;
+  gap: var(--space-page);
+  padding-block: var(--space-page) var(--space-inset);
+}
+/* The outage: the middle third of every track. */
+.strip::before { position: absolute; inset: 0 var(--out); border-inline: 1px solid var(--earth-3); background: repeating-linear-gradient(135deg, var(--earth-2) 0 1px, transparent 0 8px); content: ""; }
+.gone { position: absolute; top: 0; left: 50%; translate: -50% -50%; padding: var(--space-tight) var(--space-group); border-radius: var(--radius-full); background: var(--earth-5); color: var(--color-white); font: var(--caption); white-space: nowrap; }
+.track { position: relative; display: grid; gap: var(--space-related); }
+.track p { width: fit-content; padding-inline-end: var(--space-related); background: var(--earth-1); color: var(--earth-5); font: var(--small); }
+.track strong { margin-inline-end: var(--space-tight); font-weight: var(--weight-title); }
+.track svg { display: block; width: 100%; height: 3.5rem; border-bottom: 1px solid var(--earth-3); overflow: visible; fill: var(--earth-4); }
+.track:nth-of-type(2) svg { fill: var(--accent); }
+
+.ways article { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: var(--space-stage); padding-block: var(--space-page); border-top: 1px solid var(--border); }
+.ways article:last-child { padding-bottom: 0; }
+.ways article > div { display: grid; align-content: start; justify-items: start; gap: var(--space-related); }
+.ways h3 { font: var(--h2); letter-spacing: var(--h2-tracking); }
+.ways p { color: var(--text-secondary); line-height: var(--leading-read); text-wrap: pretty; }
+.ways pre { align-self: start; padding: var(--space-tight) 0; overflow-x: auto; }
+
+.files { border-block: 1px solid var(--border-subtle); background: var(--canvas); }
+.pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-page) var(--space-inset); }
+.live { display: inline-flex; align-items: center; gap: var(--space-tight); color: var(--success); }
+.live::before { width: var(--space-related); height: var(--space-related); border-radius: var(--radius-full); background: currentColor; content: ""; }
+.page { padding: var(--space-block); }
+.page p { margin-bottom: var(--space-inset); font: var(--h1); letter-spacing: var(--h1-tracking); }
+.page ol { padding-left: 1.4em; list-style: decimal; font: var(--body); line-height: var(--leading-read); }
+.told { display: grid; align-content: center; justify-items: start; gap: var(--space-inset); padding-inline: var(--space-page) 0; }
+.told p { color: var(--text-secondary); line-height: var(--leading-read); text-wrap: pretty; }
+
+.same { overflow-x: auto; }
+.same table { width: 100%; border-collapse: collapse; }
+.same :is(th, td) { padding: var(--space-inset) var(--space-block) var(--space-inset) 0; border-bottom: 1px solid var(--border); font: var(--body); text-align: start; white-space: nowrap; }
+.same thead th { padding-top: 0; color: var(--text-muted); font: var(--label); }
+.same tbody th { font-weight: var(--weight-title); }
+.same code { color: var(--text-secondary); font-size: .8125em; }
+
+.limits { border-block: 1px solid var(--border-subtle); background: var(--canvas); }
+.limits dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: calc(var(--space-page) + var(--space-related)) var(--space-page); }
+.limits dt { font: var(--label); letter-spacing: var(--label-tracking); }
+.limits b { display: block; margin-bottom: var(--space-related); font: var(--display); font-size: var(--text-4xl); line-height: 1; letter-spacing: var(--display-tracking); font-variant-numeric: tabular-nums; }
+.limits dd { max-width: 22em; margin-top: var(--space-tight); color: var(--text-secondary); font: var(--small); line-height: var(--leading-read); text-wrap: pretty; }
+
+.index { border-top: 1px solid var(--border); }
+.index li { display: flex; align-items: baseline; justify-content: space-between; border-bottom: 1px solid var(--border); }
+.index a { padding-block: var(--space-group); color: var(--foreground); text-decoration: none; }
+.index a:first-child { flex: 1; font: var(--h2); letter-spacing: var(--h2-tracking); }
+.index a:last-child { padding-left: var(--space-block); color: var(--text-muted); font-family: var(--font-mono); font-size: var(--text-sm); }
+.index a:hover { color: var(--accent-ink); }
+
+@media (width < 60rem) {
+  .copy { display: grid; }
+  .first, .rail, .pair { grid-template-columns: minmax(0, 1fr); }
+  .rail { gap: calc(var(--space-page) + var(--space-inset)); }
+  .told { padding: 0; }
+}
+@media (width < 44rem) {
+  .hero { padding-top: var(--space-page); }
+  .section, .inner, .signal .rail { padding-block: var(--space-screen); }
+  .section, .inner { gap: calc(var(--space-page) + var(--space-inset)); }
+  .ways article { grid-template-columns: minmax(0, 1fr); gap: var(--space-inset); padding-block: var(--space-block); }
+  .limits dl { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-page) var(--space-inset); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  /* The pen crosses the paper as the strip comes up the screen. */
+  @supports (animation-timeline: view()) {
+    .track svg { animation: pen linear both; animation-timeline: view(); animation-range: entry 60% cover 45%; }
+    @keyframes pen { from { clip-path: inset(0 100% -1px 0); } }
+  }
+}

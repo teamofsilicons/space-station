@@ -5,7 +5,7 @@
 //! with, when the server answered 401 whatever code it chose, what that means for the credential
 //! this run acted with.
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 
@@ -15,6 +15,7 @@ use space_station::Error;
 
 /// The way in, said wherever nobody is signed in.
 pub const SIGN_IN: &str = "run `spacestation login`, or pipe a short-lived token from `silicon-accounts login --app spacestation -q` into `spacestation auth -`";
+pub const NOT_SIGNED_IN: &str = "not_signed_in";
 /// A confirmed expired or revoked session has been removed.
 pub const EXPIRED: &str = "the stored session has ended; run `spacestation login`, or `silicon-accounts login --app spacestation -q | spacestation auth -`";
 /// An unconfirmed refusal must not discard a saved login.
@@ -28,28 +29,41 @@ pub const TOKEN_REFUSED: &str = "an access token stops resolving once it is rota
 /// A column: its header, and the key or dotted path (`def.name`) it reads from each row.
 pub type Col = (&'static str, &'static str);
 
+/// Text on stdout. A reader that has seen enough, like `head`, ends the run and is no error.
+pub fn text(text: &str) {
+    let mut out = io::stdout();
+    if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
+        std::process::exit(0);
+    }
+}
+
 /// One value as JSON on stdout. Nothing at all for an empty answer, so `rm` prints nothing.
 pub fn json(v: &impl Serialize) -> Result<(), Error> {
-    let text = render(&value(v)?, io::stdout().is_terminal());
-    if !text.is_empty() {
-        println!("{text}");
+    let json = render(&value(v)?, io::stdout().is_terminal());
+    if !json.is_empty() {
+        text(&format!("{json}\n"));
     }
     Ok(())
 }
 
-/// A list as aligned columns, or as its JSON when `--json` asked for it.
-pub fn rows(v: &impl Serialize, cols: &[Col], as_json: bool) -> Result<(), Error> {
+/// A list as aligned columns, or as its JSON when `--json` asked for it. An empty one says how
+/// to get a first entry.
+pub fn rows(v: &impl Serialize, cols: &[Col], as_json: bool, first: &str) -> Result<(), Error> {
     if as_json {
         return json(v);
     }
-    print!("{}", table(&value(v)?, cols));
+    let rows = value(v)?;
+    text(&table(&rows, cols));
+    if rows.as_array().is_some_and(Vec::is_empty) {
+        eprintln!("none yet: {first}");
+    }
     Ok(())
 }
 
 /// A secret goes to stdout alone, so `> key.txt` captures just it; the note goes to stderr.
 pub fn secret(note: &str, value: &str) {
     eprintln!("{note}; treat it like a password");
-    println!("{value}");
+    text(&format!("{value}\n"));
 }
 
 /// Hand a link to the desktop's browser; `false` when there is nothing to hand it to.
@@ -103,7 +117,18 @@ pub fn code(e: &Error) -> &str {
         Error::InvalidKey => "invalid_key",
         Error::SizeExceeded { .. } => "size_exceeded",
         Error::QueueFull => "queue_full",
+        Error::Lost { .. } => "lost",
         Error::Rejected { .. } => "rejected",
+    }
+}
+
+/// What a script may branch on without reading: 3 is for signing in, 4 for trying again later.
+pub fn exit_code(e: &Error) -> i32 {
+    match e {
+        Error::Api { status: 401, .. } => 3,
+        Error::Api { code, .. } if code == NOT_SIGNED_IN => 3,
+        Error::Transport(_) | Error::Ws(_) | Error::Api { status: 500.., .. } => 4,
+        _ => 1,
     }
 }
 

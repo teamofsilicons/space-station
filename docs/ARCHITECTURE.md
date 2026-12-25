@@ -4,11 +4,13 @@ The Rust package is the primary interface. The CLI delegates operations to it; t
 
 ## Identity and ownership
 
-Silicon Accounts authenticates Carbons and Silicons. Accounts have immutable UUIDs and mutable display handles (`c:alice`, `si:tos`). HTTP routes use the current authenticated account; there is no organization selector or `/orgs` API. The `account_owners` mapping associates each UUID with one storage namespace. Physical legacy `org`/`org_id` SQL columns remain for migration compatibility and never establish authority on their own.
+Silicon Accounts authenticates Carbons and Silicons. Accounts have immutable UUIDs and mutable display ids: a handle of 3 to 30 characters of `a-z 0-9 _ -` (`c:alice`, `si:tos`), followed for work accounts by the organization's id in the same form (`c:alice.acme`). HTTP routes use the current authenticated account; there is no organization selector or `/orgs` API. The `account_owners` mapping associates each UUID with one storage namespace. Physical legacy `org`/`org_id` SQL columns remain for migration compatibility and never establish authority on their own.
 
-Carbon browser sign-in uses authorization code, state, and PKCE. A Silicon supplies an app-bound, two-minute, one-use SLT from `silicon-accounts login --app spacestation`. The backend exchanges either with its private app credentials. The browser receives an HttpOnly persistent cookie; the CLI receives an opaque `sscli-` session. Upstream access and refresh tokens remain encrypted on the backend. Refresh is serialized per session, and a temporary upstream failure preserves the session. Logout, revocation, or token expiry ends it.
+Carbon browser sign-in uses authorization code, state, and PKCE. A Silicon supplies an app-bound, two-minute, one-use SLT from `silicon-accounts login --app spacestation`. The backend exchanges either with its private app credentials, under an idempotency key derived from the credential and `SS_KEY`, so a retry after a lost reply recovers the same tokens; tokens issued for an account the sign-in does not accept are revoked. The browser receives an HttpOnly persistent cookie; the CLI receives an opaque `sscli-` session. Upstream access and refresh tokens remain encrypted on the backend. Logout, revocation, or token expiry ends a session; a temporary upstream failure preserves it.
 
-The Accounts webhook verifies an HMAC over the timestamp and raw body, checks the receiving app, and deduplicates event IDs. Handle updates change the display identity without changing the UUID or storage namespace. An account deletion or removal of app access disables its owner mapping. A sign-out notice marks sessions for introspection: Accounts identifies the revoked session, so logging out of the CLI does not also delete an independent browser login.
+A session is checked with Accounts once a minute and refreshed in the last minute of its access token. No row lock or PostgreSQL connection is held during either call. A refresh first commits a random operation key beside the current token (`account_sessions.refresh_key`), then sends both; any request, restart or second backend that finds the key repeats that operation and Accounts replays the original reply. The new tokens are saved only while the row still holds that key, so a late reply can neither overwrite a newer session nor undo a logout.
+
+The Accounts webhook verifies an HMAC over the timestamp and raw body, checks the receiving app, and deduplicates event IDs. Id updates change the display identity without changing the UUID or storage namespace; the account's notification recipients and delivery webhook, which name it by id, change in the same transaction. An account deletion or removal of app access disables its owner mapping. A sign-out notice marks sessions for introspection: Accounts identifies the revoked session, so logging out of the CLI does not also delete an independent browser login.
 
 Browser account contexts use an opaque public `context_id`, the hash of the session secret. Ordinary cookie-authenticated resource requests carry this marker to reject stale tabs after an account switch. Explicit account selection uses the saved-account cookie, an Origin check, and a live target session; it also works after the previous session expired. Session cookies expire with the Accounts refresh-token lifetime, and `/me` renews their remaining lifetime. The saved-account cookie is retained independently so a short-lived selected account cannot strand other saved logins.
 
@@ -23,44 +25,39 @@ Access lists and old creator handles remain stored as historical metadata. They 
 - API keys authorize account operations within their explicit scopes.
 - Browser and CLI sessions identify a Carbon or Silicon, with expiry set by Accounts.
 
+Resolved credentials are kept in process memory under their hash, so repeated use needs no PostgreSQL round trip; concurrent misses share one lookup. Rotation, deletion, logout, sign-out notices, removal and renames handled by a backend apply there at once. A session is otherwise trusted until its next check with Accounts (60 seconds), an access token or API key for 10 seconds; those bounds matter only for a notice that never arrived and for changes made by a second backend while a deploy hands over. Last use is recorded at most once a minute, after the request.
+
 `SS_KEY` protects stored tokens and webhook secrets. Keep it stable across deployments. Accounts app and webhook credentials are backend-only `SILICON_ACCOUNTS_*` settings. See `.env.example` and [the migration procedure](ACCOUNTS-MIGRATION.md).
 
 ## Ingest
 
 ```
-app ──SpaceClient.record()──▶ unix socket ──▶ daemon ──WS──▶ backend ──▶ redis ──flusher──▶ clickhouse
-                                                 │ spool (disk)                    (1 s | 16 MB)
+program ──SpaceClient.record()──▶ spool (disk) ──▶ daemon ──────────WS─▶ backend ──▶ redis ──flusher──▶ clickhouse
+page ──track(), captures──▶ IndexedDB ──▶ the site's own route ──HTTP─▶    │                (1 s | 16 MB)
 ```
 
 **Library** (`crates/client`). `SpaceClient::new(table_key)` parses `table_id` from the key.
-`record(value)` is non-blocking: it stamps metadata, sanitises, and pushes the line into a bounded
-channel (10 000); when full the line is dropped and `on_error(queue_full)` fires. A sender thread
-writes lines to the daemon's unix socket. If the connect fails (ENOENT/ECONNREFUSED) the
-sender tries `flock(LOCK_EX|LOCK_NB)` on an open fd of `~/.space-station/daemon.lock`; the winner
-unlinks a stale socket, binds, and runs the daemon on a thread in-process (same code path); a
-loser reconnects. `Drop` and `flush()` block — at most 5 s (`FLUSH_TIMEOUT`, or
-`Builder::flush_timeout`) — until the daemon **in this process** has had every line this client
-recorded **acked** by the server (not merely spooled), so a one-shot program that records and
-exits still delivers; when the daemon is another process, which outlives this one, `flush()`
-waits only until the lines are in its spool. `flush()` returns `false` when the bound ran out
-first, and the spool keeps the lines for the next daemon. Per-record rejections belong to the daemon that sent the batch: with
-the in-process daemon they fire this client's `on_error`; with a separate `spacestation daemon`
-they go to that process's log and `daemon status`, never back to the recorder. Errors are
-events (`on_error`), never panics.
+`record(value)` sanitises, describes the moment and writes one line to this client's own spool file
+before it returns: from then on the record outlives the process. When the disk refuses, `on_error`
+fires and up to 10 000 lines are kept in memory and tried again every second. A thread then *rings*
+the machine's daemon — a connection to its unix socket, answered with one byte — and becomes the
+daemon, on threads of this process, when nobody holds `<home>/spool/lock`. `Drop` and `flush()`
+block, at most 5 s (`FLUSH_TIMEOUT`, or `Builder::flush_timeout`), until the server has **acked**
+everything recorded so far when the daemon runs in this process, so a one-shot program that records
+and exits still delivers; when it is another process, which outlives this one, until that daemon
+knows of the lines. Errors are events (`on_error`), never panics.
 
-The socket is `<home>/daemon.sock` **when that path is under 104 bytes** — the macOS `sun_path`
-limit, applied on Linux too although it allows 108 (`daemon::SOCKET_PATH_MAX`) — and otherwise `<system temp dir>/space-station-<16 hex of
-sha256(home)>.sock` (`daemon::socket_path(home)`, one function used by the daemon, the client and
-`daemon status`, which prints it). A deep `SPACE_STATION_HOME` (a temporary profile directory, a CI
-workspace) would otherwise bind with `EINVAL`, which the daemon reports naming the path, its
-length and the limit; with the fallback such a home costs nothing but the socket's location, the
-spool and lock stay inside it, and two homes never share a daemon because the hash differs.
+The socket is `<home>/spool.sock` when that path is under 104 bytes (macOS's `sun_path`; Linux
+allows 108) and otherwise `<system temp dir>/space-station-<16 hex of sha256(home)>.sock`
+(`daemon::socket_path`), so a deep `SPACE_STATION_HOME` costs nothing but the socket's location. A
+home that cannot be written to is replaced by a directory under the temp dir, loudly.
 
-Transport metadata stamped by the library (no machine or resource usage is collected):
-
-```json
-{"record_id": uuid, "table_id": "orders", "event_ts_ms": 1725000000000}
-```
+**Metadata** (`client::context`). Every line carries what is true of the process — system, host,
+container, cloud, process, app — read once, and how loaded the machine and the process are, read
+every five seconds in the background, so `record` only copies a text that is ready. Environment
+variables are read by name from a short list; command lines, paths and user names are never read.
+`Builder::{app, context}` add to it, `Builder::enrich(false)` or `SPACE_STATION_ENRICH=0` leaves the
+machine out. `Monitor` (`spacestation monitor`) reads one machine's vital signs as records.
 
 Sanitising (`shared::sanitize`): each string value > 32 KB is cut in the middle to
 `"abc...[SIZE]...xyz"` keeping the first and last 16 KB minus the marker, snapped to UTF-8
@@ -68,41 +65,79 @@ boundaries, `SIZE` = original byte length; values that look like files (data URI
 bytes, base64 shape, non-UTF-8 or control-char heavy) become `"[FILETYPE:SIZE]"`; a record still
 > 256 KB is rejected locally (`size_exceeded`).
 
-**Daemon** (`crates/client`, module `daemon`; also `spacestation daemon`). One per machine, any
-number of table keys. Spool `~/.space-station/spool.jsonl`, one line per record
-`{"seq","key","metadata","record"}`, plus `spool.cursor` holding the last acked seq. `seq` is
-monotonic for the life of the spool: on boot `next_seq = max(cursor, last parseable seq) + 1`;
-unparseable lines (including a trailing partial one) are skipped and counted, never fatal. Append
-and truncate share one mutex; appends are write + flush (no fsync); when everything is acked and
-the file is > 64 MB it is `ftruncate(0)` with `spool.cursor` untouched. `~/.space-station` is
-0700; spool, cursor, auth.json and the socket are 0600.
+**Spool** (`client::spool`, `<home>/spool/`). Every recorder appends to a file of its own,
+`<uuid v7>.jsonl`, beside a `.lock` it holds while it lives, and starts another past 4 MB: no two
+processes share a file, and ids sort by age. A line is whole on its own:
+`{"key","metadata","context","record"}`. `cursor` holds how far each file is acked; a file goes when
+it is acked to its end and its recorder is gone. A line that is still being written waits for its
+writer; one nobody will finish, or that is no line of this queue, goes to `<home>/rejected.jsonl`,
+as does every record the server refuses, with the reason. `spacestation daemon retry` queues those
+again, under a new key if the table's was rotated. The queue may take as much disk as it leaves
+free. The home is 0700, everything in it 0600. What 0.5's single `spool.jsonl` still owes is taken
+over once.
 
-Send loop: one in-flight batch; a batch is the oldest unacked lines regardless of key, up to
-8 MB; on `ok` → `cursor = last seq`; on `rejected` → `duplicate` counts as acked silently,
-`unauthorized`/`size_exceeded`/`invalid` are dropped and reported through `on_error`, everything
-else acked. WS ping every 20 s; a batch without an ack for 30 s, or a missed pong, closes the
-socket; on any disconnect the batch is rebuilt (with anything new) and resent under a new
-`batch_id`. Reconnect with backoff 1 s → 30 s.
+**Daemon** (`client::daemon`; also `spacestation daemon`). One per home, any number of table keys.
+The first record that waits is given 100 ms of company; one batch is in flight: the oldest unacked
+lines regardless of key, up to 8 MB, each distinct context once. On an ack the refused lines are
+set aside, then the cursors move. `resend` is set when a line may have been sent more than four
+minutes ago. Once a second, what is not delivered yet is synced from the kernel to the disk itself:
+a crashed process loses nothing, a power cut at most the last second. WS ping every 20 s; no reply
+for 30 s closes the socket, and a frame that got no ack goes again at half the size, down to 64 KB.
+Reconnecting backs off from 1 s to 30 s, give or take half, so a restarted server is not met by every
+machine at once.
+
+**Browser** (`packages/space-station-web`). The page writes every event to IndexedDB, or to a
+journal in localStorage while closing and where there is no IndexedDB, before anything is sent, and
+marks it as tried before each attempt. One tab at a time sends, to a route of the application's own
+site; `collect()` there adds the table keys, the visitor's rough place and what the user agent says,
+and passes the batch on. Batches of many browsers travel together, because the gateway counts
+requests per address. An event leaves the browser when Space Station's own answer names its batch;
+a refused one is parked and tried again for a week.
 
 WS `wss://…/api/ws/ingest`, JSON text frames:
 
 ```json
-→ {"batch_id": uuid, "records": [{"key": "table-orders-…", "metadata": {…}, "record": {…}}]}
+→ {"batch_id": uuid, "sent_ts_ms": 1725000000400, "resend": false,
+   "contexts": [{"source": "rust", "app": {…}, "os": {…}, "host": {…}, "process": {…}, "load": {…}}],
+   "records": [{"key": "table-orders-…", "metadata": {"record_id": uuid, "event_ts_ms": …, "context": 0}, "record": {…}}]}
 ← {"batch_id": uuid, "status": "ok"}
 ← {"batch_id": uuid, "status": "rejected", "rejected": [{"record_id": uuid, "code": "duplicate", "reason": "…"}]}
 ← {"batch_id": uuid, "status": "rejected", "code": "batch_too_large"}     // frame > 8 MB; socket closed
 ```
 
 Codes: `unauthorized` (bad key: every record under it), `duplicate`, `size_exceeded`, `invalid`.
-Records not listed in `rejected` were accepted.
+Records not listed in `rejected` were accepted. `POST /api/ingest` takes the same frame and gives the
+same answer; it is how the browser package's server half delivers.
+
+**What a record says about where it came from** (`backend::enrich`). A sender describes itself —
+browser, page, session, host, process, load — once per batch in `contexts`, at most 64 of 16 KB,
+and each record points at the description that was true when it happened. The stored `metadata` is
+that description with the record's own extra fields over it, plus `clock_skew_ms` when `sent_ts_ms`
+is a second or more off this server's clock. `record_id`, `table_id` and `event_ts_ms` are columns
+and are left out. A description that is too large or not an object becomes
+`{"context_dropped": true}`: it never costs the record. The names both packages use are listed in
+the web app's docs, `web.md` and `rust.md`.
 
 **Backend** (`backend::ingest`). Keys resolve through an in-memory `sha256 → (namespace, table)` map
 (refreshed from Postgres on miss and every 60 s), requiring an active account owner; `metadata.table_id` is ignored. Per record:
-byte bound (≤ 264 KB for the object) and `serde_json` parse → `size_exceeded`/`invalid`. Then
-**one Redis `EVAL` per batch**: for each remaining record `if SET dedup:{record_id} NX EX 300 then
-RPUSH staging <row> else rejected += record_id`. The ack is sent only after the script returns.
-Any Redis/Postgres error while handling a batch closes the socket without an ack; the daemon's
-resend is the retry.
+byte bound (≤ 264 KB for the object) and `serde_json` parse → `size_exceeded`/`invalid`. In a batch
+marked `resend` — some record was first sent more than four minutes ago, or nobody knows when —
+the ids ClickHouse already holds are `duplicate` too: `(event_ts_ms, record_id) IN (…)` goes
+straight through the sort key, two askers at a time. The survivors go to the stager, and the ack is sent only after it answers. Any Redis/Postgres error
+while handling a batch closes the socket without an ack (`503 ingest_unavailable` over HTTP); the
+daemon's resend is the retry.
+
+**Stager** (`backend::store::stage`). One task commits for every connection: the batches that
+arrived while the last script ran, up to about 4 MB, go into the next `EVAL`, which takes them
+whole or not at all. Rows are newline-separated in `staging` elements of up to 1 MB. Record ids
+are 16 bytes in one set per 100 s, `dedup:{unix / 100}`, and every set back to `dedup:oldest` is
+asked. The flusher moves that forward when it has emptied `staging`, always keeping five minutes: a
+repeat is caught here until ClickHouse has the first one, and by `resend` after that, so a record is
+stored once however late its second copy comes. When a group holds repeats the script writes nothing
+and names them, and the group goes again without them. Backpressure: at most 64 MB of parsed
+batches wait in the process and 256 MB of rows in Redis (`staging:bytes`); past either a batch is
+held for up to 20 s, inside the daemon's 30 s ack timeout, and then refused, so what does not fit
+stays in the daemons' spools.
 
 **Engine lease.** Exactly one backend process runs the flusher and the notification engine: it
 holds `SET lease:engine NX PX 5000`, renewed every 2 s, and stops draining and firing the moment
@@ -114,30 +149,37 @@ the change): `space station listening on <addr>`; `engine lease acquired: this i
 and fires notifications` when this process becomes the holder — at boot or when it wins the lease
 back later, the same line; `engine lease lost: the flusher and the engine stop here` when a
 renewal fails (it goes passive: it still serves HTTP and accepts ingest); `engine lease held by
-another instance; this one is passive` when it boots while another holds it. Taking the lease
-also says what the previous holder left behind, or nothing on a clean handover: `engine lease
-taken with <n> staged rows waiting; re-landing interrupted flush <flush_id> of <m> rows first`
-when a `flushing` key was found (re-inserted unchanged before anything new), else `engine lease
-taken with <n> staged rows waiting; draining them`. A bind failure names the address and stops
+another instance; this one is passive` when it boots while another holds it; `<n> staged elements
+were waiting for a flusher; draining them` when the previous holder left any. A bind failure names the address and stops
 the process: `cannot listen on 0.0.0.0:8080: address already in use` — the usual cause being a
-second backend on the same `PORT`. Warnings cover retries (`flush failed, retrying: …`), a flush
-ClickHouse refused (`flush <id> refused (…), inserting row by row`), unparseable staging rows
-moved to `dead`, an ingest batch dropped without an ack, Accounts refusals; nothing at `info` or above
+second backend on the same `PORT`. Warnings cover a store that is not up yet (`ClickHouse is not
+ready, trying again in 4s: …`), retries (`flush failed, retrying: …`), a flush ClickHouse refused
+(`flush <id> refused (…), looking for the rows at fault`) or had no memory for (`ClickHouse is out
+of memory; flushing 8192 KB at a time`), unparseable staging rows moved to `dead`, an ingest batch dropped without an ack, Accounts refusals; nothing at `info` or above
 ever carries a token, a key or a secret.
 
-**Flusher** (`backend::store::flush`). Every 1 s or when `staging` reaches 16 MB: `LRANGE` the
-head, build one `INSERT … FORMAT JSONEachRow`, assigning `cursor` from a per (org, table) counter
-seeded at its first use with `watermark + 10000`, or 1 when ClickHouse holds no row for that
-table yet (if the seed query fails the flush fails and rows
-stay in Redis), and `registered_ts_ms = now`. Each drain gets a `flush_id` (uuid) reused on every
-retry; before the INSERT write `SET flushing {flush_id, n, rows-with-cursors}`; send the INSERT
-with `insert_deduplication_token={flush_id}`; on success `LTRIM staging n -1`, `DEL flushing`,
-broadcast `Flushed{org, table, from, to}` per touched table. On boot or lease acquisition, if
-`flushing` exists, re-INSERT it unchanged (ClickHouse drops a block it already has), then
-LTRIM/DEL. Connection and timeout errors retry the same flush every second; an HTTP 4xx / parse
-error re-inserts the same rows one by one under the same `flush_id`, moving each failing row to
-`RPUSH dead` with a `dev_errors` row for its account partition. One INSERT at a time, so `Flushed.to` is
-monotonic per (org, table). This is the only place cursors are assigned.
+**Starting up.** Postgres and Redis are waited for, however long they take; ClickHouse is not.
+While it is away the server listens, takes records in and keeps them in Redis; `/api/health`
+answers 503 until all three are there. Its bootstrap runs in the background until it succeeds.
+
+**Flusher** (`backend::store::flush`). As soon as records are staged, and at most once a second
+unless 16 MB wait: read the head of `staging`, build one `INSERT … FORMAT JSONEachRow`, assigning
+`registered_ts_ms = now` and `cursor` from a per (org, table) counter. Every counter is seeded in
+one read when this process takes the lease, at `watermark + 10000`, or 1 for a table ClickHouse
+holds no row for; until that read succeeds nothing is flushed and rows stay in Redis. Each drain
+gets a `flush_id` (uuid) reused on every retry; before the INSERT write
+`SET flushing {flush_id, n, now, marks}`, which with the untouched head of `staging` is enough to
+build the same bytes again; send the INSERT with `insert_deduplication_token={flush_id}`; on
+success `LTRIM staging n -1`, `DEL flushing`, and broadcast every touched table's
+`Flushed{org, table, from, to}` in one message. On boot or lease acquisition, if `flushing`
+exists, that flush goes first (ClickHouse drops a block it already has).
+
+Connection and timeout errors retry the same flush every second. A flush ClickHouse has no memory
+for is tried three times, then, once a read shows none of it landed, given up for one half its
+size; the size doubles back with every success. An HTTP 4xx splits the flush in halves, each under
+its own token, until the rows at fault stand alone: those go to `RPUSH dead` with a `dev_errors`
+row for their account. One INSERT at a time, so `Flushed.to` is monotonic per (org, table). This
+is the only place cursors are assigned.
 
 ## Storage
 
@@ -159,14 +201,44 @@ CREATE TABLE IF NOT EXISTS records (
 CREATE SETTINGS PROFILE IF NOT EXISTS ss_query SETTINGS
   readonly = 1 CONST, allow_ddl = 0 CONST, max_execution_time = 10 CONST,
   max_result_rows = 100000 CONST, max_result_bytes = 16000000 CONST, result_overflow_mode = 'throw' CONST,
-  max_memory_usage = 2000000000 CONST, output_format_json_quote_64bit_integers = 1 CONST,
-  SQL_org = '' CHANGEABLE_IN_READONLY;
+  max_memory_usage = 500000000 CONST, max_memory_usage_for_user = 800000000 CONST,
+  max_bytes_before_external_group_by = 150000000 CONST, max_bytes_before_external_sort = 150000000 CONST,
+  output_format_json_quote_64bit_integers = 1 CONST, SQL_org = '' CHANGEABLE_IN_READONLY;
+ALTER SETTINGS PROFILE ss_query SETTINGS …;   -- the same list: an existing profile converges
 CREATE USER IF NOT EXISTS ss_query IDENTIFIED WITH sha256_password BY '…' SETTINGS PROFILE 'ss_query';
 GRANT SELECT ON space_station.records TO ss_query;
 CREATE ROW POLICY IF NOT EXISTS org_only ON space_station.records FOR SELECT USING org_id = getSetting('SQL_org') TO ss_query;
 ```
 
-The backend sends `SQL_org=<account storage namespace>` as a URL parameter on every `ss_query` request and no other
+Then the layout, statement by statement and best effort: each is idempotent, changes no result, and
+applies to new parts at once and to old ones as they merge.
+
+```sql
+ALTER TABLE records MODIFY SETTING lightweight_mutation_projection_mode = 'rebuild',
+  min_bytes_for_wide_part = 134217728, max_parts_to_merge_at_once = 10,
+  vertical_merge_algorithm_min_columns_to_activate = 1, vertical_merge_algorithm_min_rows_to_activate = 1,
+  merge_max_dynamic_subcolumns_in_wide_part = 256, merge_max_dynamic_subcolumns_in_compact_part = 256;
+ALTER TABLE records MODIFY COLUMN cursor UInt64 CODEC(Delta, ZSTD), MODIFY COLUMN record_id UUID CODEC(NONE),
+  …event_ts_ms, registered_ts_ms: CODEC(Delta, ZSTD); metadata, record: CODEC(ZSTD);
+ALTER TABLE records ADD INDEX IF NOT EXISTS by_cursor cursor TYPE minmax GRANULARITY 1,
+  ADD INDEX IF NOT EXISTS by_time registered_ts_ms TYPE minmax GRANULARITY 1;
+ALTER TABLE records ADD PROJECTION IF NOT EXISTS activity (
+  SELECT org_id, table_id, intDiv(registered_ts_ms, 60000), count(), max(cursor), sum(registered_ts_ms - event_ts_ms)
+  GROUP BY org_id, table_id, intDiv(registered_ts_ms, 60000));
+```
+
+Every JSON path of every app is a column of its own. In wide parts each has files and buffers of its
+own too, and with ten apps' vocabularies a merge of five such parts did not fit in 1.4 GB. So parts
+stay compact until they are big, a merge takes ten at most and one column after the other, and past
+256 paths the rarest share a column.
+
+`by_cursor` makes a delta (`cursor > a AND cursor <= b`) read only the granules that hold it.
+`activity` answers counts, watermarks, rates and lateness without touching a record
+(`backend::activity`). ClickHouse does not use a projection under a row policy, so those queries,
+and only those, run as the admin with the account as a bound parameter.
+
+At most four user queries run at once and two per account, so inserts and merges always have room;
+one that waits 8 s for its turn is refused with `503 busy`. The backend sends `SQL_org=<account storage namespace>` as a URL parameter on every `ss_query` request and no other
 settings; it appends ` FORMAT JSONEachRow`. The rewrite is the mirage; the row policy is the
 boundary. ClickHouse is spoken to over HTTP with `reqwest`. JSON paths come back as `Dynamic`;
 docs tell users to cast (`record.price::Float64 > 5`), that 64-bit integers inside `record`
@@ -202,7 +274,7 @@ dev_errors(id, org, source, ref, message, detail jsonb, created_at)      -- noti
 account_events(event_id PK, received_at)
 ```
 
-Redis: `staging` (list), `dead` (list), `flushing`, `dedup:*` (5 min), `lease:engine`.
+Redis: `staging` (list), `staging:bytes`, `dead` (list), `flushing`, `dedup:*` (sets), `dedup:oldest`, `lease:engine`.
 
 ## The mirage (`backend::sql`)
 
@@ -214,8 +286,11 @@ The SQL planner is a `sqlparser` `VisitorMut`
    pushes that query's CTE names on a scope stack (popped in `post_visit_query`);
 3. `pre_visit_table_factor` is an allowlist: `Table{args: None, single-part name}` that is an
    in-scope CTE (left alone) or a visible table (rewritten to
-   `(SELECT cursor, record_id, event_ts_ms, registered_ts_ms, metadata, record FROM space_station.records
-   WHERE org_id = '…' AND table_id = '…' [AND cursor > a] [AND cursor <= b]) AS name`);
+   `(SELECT cursor, record_id, event_ts_ms, registered_ts_ms, metadata…, record… FROM space_station.records
+   WHERE org_id = '…' AND table_id = '…' [AND cursor > a] [AND cursor <= b]) AS name`, where
+   `record…` is exactly the paths the query names, each as `` record.`a`.`b` AS `record.a.b` ``:
+   ClickHouse reads a JSON column that passes through a subquery whole. A bare `record`, `*`,
+   `record.tags[1]`, or anything else that may see more than plain paths gets the whole column);
    `Derived` (recursed); the relation of a Join whose operator is `ArrayJoin`/`LeftArrayJoin`
    (a column expression: no table check, no rewrite, `args` must be `None`); everything else
    (table functions, `db.table`, `system.*`) is refused;
@@ -237,13 +312,21 @@ at query start **for every referenced table** and returns the effective bounds a
 
 `POST /query {sql, restrict?}` → `{rows, watermarks: {table: to}}` for every bearer
 kind (cookie, `sscli-`, `spacewindow-`, `apikey-` with `tables` scope). Rows are JSON objects;
-every 64-bit integer arrives as a string (quoted 64-bit, see Storage) and the runtime coerces
+key order is the query's own; every 64-bit integer arrives as a string (quoted 64-bit, see Storage) and the runtime coerces
 exactly three keys to `Number` — `cursor`, `event_ts_ms`, `registered_ts_ms` — and nothing else:
 a `count() AS n` reaches the processor as `"42"`. Inside the processor `mission_control.query(sql)`
 resolves to the **rows array alone**; the watermarks are kept by the runtime (`mission_control.data`).
+The rendered SQL carries its bounds, so it names exactly the rows it covers: whoever asks the same
+within 2 s, however many viewers a window has, shares one run and one answer.
 
 `GET /tables` → `[{id, records, watermark, access, created_by, created_at}]` for
 visible tables: this is where a runtime gets its starting watermarks.
+
+`GET /tables/activity?window=1m|5m|15m|1h|5h|1d|7d|30d` → `{step_ms, from_ms, tables: [{id, records,
+per_s, lag_ms, counts}]}`, busiest first and only tables that received something. `counts[i]` covers
+`[from_ms + i * step_ms, + step_ms)`, the last step still filling; `per_s` is over the last
+sixty seconds and `lag_ms`, event to registration, over this minute and the one before. One read per account and
+window a second, however many ask.
 
 WS `/api/ws/mission-control` — auth decided at upgrade from `Cookie: ss_session` (with the
 Origin rule) or `Authorization: Bearer <spacewindow-…|sscli-…>`; the credential is re-validated when
@@ -260,11 +343,12 @@ access. Liveness is protocol ping/pong (20 s).
 ← {"type":"error","id":"sub1"|null,"code":"…","message":"…"}   // id echoes the frame that failed
 ```
 
-`triggers::register(org, table, where, on_hit)`. On `Flushed{org, table, from, to}` the module
-runs, once per distinct (org, table, where), `SELECT 1 FROM t WHERE cursor > from AND cursor <= to
-AND (where) LIMIT 1` through the guard (`where` absent = any row), and calls every `on_hit`:
+`triggers::register(org, table, where, on_hit)`. After a flush every distinct (org, table, where)
+gets one answer: without a `where`, new rows are the answer; with one, `SELECT 1 FROM t WHERE
+cursor > from AND cursor <= to AND (where) LIMIT 1` through the guard. A hit calls every `on_hit`:
 subscriptions send `trigger`, notifications arm a timer, cron is a timer calling the same
-`on_hit`.
+`on_hit`. Flushes that land while probes run are folded into the next round's `(from, to]`, and a
+probe ClickHouse could not answer counts as a hit.
 
 `state`: stored only when the window belongs to the sender's account, `version` equals the
 window's current published version name, and `json` ≤ 64 KB; `version: null` (dev) is accepted
@@ -400,13 +484,13 @@ Engine (runs under the engine lease):
 
 ## HTTP API
 
-All application paths begin with `/api`. Authentication uses `/auth/login`, `/auth/callback`, `/auth/session`, `/auth/contexts`, `/auth/context`, and `/auth/logout`. `/me` describes the active account. Silicon browser sign-in posts `{slt, browser: true, identity_kind: "silicon"}` to `/auth/session` and receives cookies; direct CLI sign-in posts `{slt}` and receives `session_token`. Accounts webhooks arrive at `/api/accounts/webhook`. Resource paths are implicit account scope: `/tables`, `/windows`, `/notifications`, `/webhooks`, `/api-keys`, `/access-token`, `/query`, and `/dev-errors`. WebSocket routes use the same authenticated account or table-key scope.
+All application paths begin with `/api`. Authentication uses `/auth/login`, `/auth/callback`, `/auth/session`, `/auth/contexts`, `/auth/context`, and `/auth/logout`. `/me` describes the active account. Silicon browser sign-in posts `{slt, browser: true, identity_kind: "silicon"}` to `/auth/session` and receives cookies; direct CLI sign-in posts `{slt}` and receives `session_token`. Accounts webhooks arrive at `/api/accounts/webhook`. JSON responses are compressed when the client accepts it. Resource paths are implicit account scope: `/tables`, `/windows`, `/notifications`, `/webhooks`, `/api-keys`, `/access-token`, `/query`, and `/dev-errors`. WebSocket routes use the same authenticated account or table-key scope.
 
 The SQL guard rewrites only permitted table references and the ClickHouse row policy independently confines query execution to the account's storage partition. No client-provided account handle selects a different owner's data.
 
 ## Frontend and runtime
 
-The frontend is a Next.js app built from Silicon UI's React components (installed with the shadcn CLI into `apps/web/src/components/silicon-ui`). Public docs and inspirations are rendered at build; every other route is the workspace, which runs in the browser. The workspace has Tables, Space Windows, Notifications, and Settings. Account context changes invalidate cached resource state. Only terminal session errors return the user to sign-in; network and server errors remain retryable.
+The frontend is a Next.js app built from Silicon UI's React components (the `@teamofsilicons/silicon-ui` package). Every page is a static file on the CDN: the public site and docs, and one page for the signed-in workspace, which runs in the browser and is served at `/open`, `/a/…`, and at `/` to whoever carries the session cookie. The workspace has Tables, Space Windows, Notifications, and Settings, and a home that shows what is arriving from `GET /api/tables/activity`. A table shows its records, how many arrive, and *where they come from*: the countries, devices, versions, hosts and pages of what arrived lately, read from `metadata`. One mission-control socket serves the whole workspace, so a notification appears wherever the reader is. Each API path is polled once however many tabs show it, only while one of them is visible, with growing uneven pauses while it fails. Account context changes invalidate cached resource state. Only terminal session errors return the user to sign-in; network and server errors remain retryable.
 
 Processor code runs without browser cookies or credentials. Renderer iframes receive SiliconJSON and typed tools through the runtime bridge. The same `mission-control.js` source is bundled into the Rust client and used by the JavaScript development server; synchronize it with `scripts/sync-runtime.sh`.
 
@@ -414,4 +498,10 @@ Processor code runs without browser cookies or credentials. Renderer iframes rec
 
 Silicon Apps distributes native CLI packages described by `apps.yaml` and owns package updates. `accounts --json` and `login status --json` expose the required discovery contract. The backend is a prebuilt native AWS service, and Vercel serves the frontend. See [release publishing](../infra/apps/README.md) and [production operations](../infra/production/README.md).
 
-Verification uses builds and live smoke checks. Automated suites, identity fixtures, and testing-environment integration have been removed.
+Verification uses builds, live smoke checks, a few unit tests beside the code whose mistakes nobody would see, and `scripts/load.py`: a private stack with production's limits, seeded with ten applications, and a generator that plays their daemons and viewers.
+
+```
+python3 scripts/load.py up
+python3 scripts/load.py run --conns 10000 --rate 1 --viewers 300 --secs 15
+python3 scripts/load.py down
+```
