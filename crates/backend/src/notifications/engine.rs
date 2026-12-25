@@ -23,6 +23,9 @@ use crate::{dev_errors, query, sql};
 /// A definition, or a subscription, changed here. The engine is one process (it runs under the
 /// lease) and it owns the write path, so a `Notify` is the whole signal.
 static CHANGED: Notify = Notify::const_new();
+/// What ClickHouse says when there was too much to read or to answer, not something wrong.
+const TOO_MUCH: [&str; 3] = [ONE_ANSWER, "TIMEOUT_EXCEEDED", "MEMORY_LIMIT_EXCEEDED"];
+const ONE_ANSWER: &str = "TOO_MANY_ROWS_OR_BYTES";
 /// How long a worker with nothing armed sleeps before looking again.
 const IDLE: Duration = Duration::from_secs(3600);
 
@@ -33,8 +36,10 @@ pub fn changed() {
 pub struct Engine;
 
 impl Engine {
-    /// Starts the supervisor; it does nothing until this process holds the lease.
+    /// Starts the supervisor, which does nothing until this process holds the lease, and the
+    /// webhook deliveries.
     pub fn start(state: AppState) {
+        tokio::spawn(deliver::run(state.clone()));
         tokio::spawn(supervise(state));
     }
 }
@@ -93,6 +98,8 @@ async fn spawn_all(state: &AppState) -> Fleet {
                     .ok()?,
                 recipients: crate::access::list(&recipients),
                 cursors: serde_json::from_value(cursors).unwrap_or_default(),
+                span: u64::MAX,
+                skipped: false,
                 last_cron_at,
             };
             Some(tokio::spawn(work(state.clone(), job, leaving.clone())))
@@ -101,14 +108,18 @@ async fn spawn_all(state: &AppState) -> Fleet {
     (generation, workers)
 }
 
-/// One notification as the engine holds it: the definition, who it goes to, and the two things
-/// that move.
+/// One notification as the engine holds it: the definition, who it goes to, and what moves.
 struct Job {
     id: Uuid,
     org: String,
     def: Def,
     recipients: Vec<String>,
     cursors: BTreeMap<String, u64>,
+    /// How many cursors of a table one run reads at most: halved when that was too much, doubled
+    /// when it was not.
+    span: u64,
+    /// The last run passed over a record no answer can hold.
+    skipped: bool,
     last_cron_at: Option<DateTime<Utc>>,
 }
 
@@ -137,7 +148,9 @@ async fn work(state: AppState, mut job: Job, mut leaving: watch::Receiver<()>) {
                 }
                 if scheduled || armed_now {
                     // A schedule reads the whole table; a table trigger reads only its delta.
-                    run(&state, &mut job, scheduled).await;
+                    if run(&state, &mut job, scheduled).await {
+                        armed = Some(Instant::now());
+                    }
                 }
             }
         }
@@ -176,10 +189,32 @@ pub fn restrict(def: &Def, cursors: &BTreeMap<String, u64>) -> BTreeMap<String, 
 /// One run: the sql over the delta (or over everything, for a schedule), every good row through
 /// the cooldown and out, then the cursors move to the watermarks the query echoed. A bad row is
 /// a dev error and nothing else — the cursors still move, or every later run would meet it again.
-async fn run(state: &AppState, job: &mut Job, whole: bool) {
-    let restrict = if whole { BTreeMap::new() } else { restrict(&job.def, &job.cursors) };
-    match query::run(state, &job.org, None, &job.def.sql, &restrict).await {
-        Err(e) => report(state, job, &e.message, json!({"code": e.code})).await,
+/// A delta that is too much for one query is read in parts, each a run of its own; `true` asks for
+/// the next. A record too big for any answer is reported and passed over.
+async fn run(state: &AppState, job: &mut Job, whole: bool) -> bool {
+    let (mut delta, mut widest, mut more) = (BTreeMap::new(), 0, false);
+    for (table, _) in job.def.tables().filter(|_| !whole) {
+        let from = job.cursors.get(table).copied().unwrap_or(0);
+        // If this cannot be read now, neither can the query, which says why.
+        let end = state.store.watermarks.get(&job.org, table).await.unwrap_or(from);
+        let to = end.min(from.saturating_add(job.span));
+        (widest, more) = (widest.max(to.saturating_sub(from)), more || to < end);
+        delta.insert(table.to_owned(), Restrict { from: Some(from), to: Some(to) });
+    }
+    match query::run(state, &job.org, None, &job.def.sql, &delta).await {
+        Err(e) if widest > 1 && TOO_MUCH.iter().any(|m| e.message.contains(m)) => {
+            job.span = widest / 2;
+            return true;
+        }
+        Err(e) => {
+            report(state, job, &e.message, json!({"code": e.code})).await;
+            if widest != 1 || !e.message.contains(ONE_ANSWER) {
+                return false;
+            }
+            job.cursors.extend(delta.into_iter().filter_map(|(table, read)| Some((table, read.to?))));
+            // Twice in a row, and it is the sql that is too big, whatever the record.
+            more &= !std::mem::replace(&mut job.skipped, true);
+        }
         Ok(result) => {
             let rows: Vec<Value> = serde_json::from_str(result.rows.get()).unwrap_or_default();
             for row in &rows {
@@ -189,6 +224,7 @@ async fn run(state: &AppState, job: &mut Job, whole: bool) {
                 }
             }
             job.cursors.extend(result.watermarks);
+            (job.span, job.skipped) = (job.span.saturating_mul(2), false);
         }
     }
     let sql = "UPDATE notifications SET cursors = $2, last_cron_at = $3 WHERE id = $1";
@@ -196,6 +232,7 @@ async fn run(state: &AppState, job: &mut Job, whole: bool) {
     if let Err(e) = saved.execute(&state.store.pg).await {
         tracing::warn!("notification {} could not save its cursors: {e}", job.id);
     }
+    more
 }
 
 /// A row the sql returned, as an event: `{dedup_key: a non-empty string of at most 256 bytes,
@@ -206,12 +243,17 @@ fn event(row: &Value) -> Option<(&str, &str, &Value)> {
     Some((key, row.get("text")?.as_str()?, metadata))
 }
 
-/// The cooldown, in one statement: the event is delivered only if this INSERT inserted it.
+/// The cooldown and the webhook deliveries, in one statement: the event is delivered only if this
+/// INSERT inserted it.
 async fn fire(state: &AppState, job: &Job, dedup_key: &str, text: &str, metadata: &Value) {
-    let insert = "INSERT INTO notification_events (notification, org, dedup_key, text, metadata) \
+    let insert = "WITH event AS (INSERT INTO notification_events (notification, org, dedup_key, text, metadata) \
                   SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS (SELECT 1 FROM notification_events \
                   WHERE notification = $1 AND dedup_key = $3 AND created_at > now() - $6::interval) \
-                  RETURNING id, created_at";
+                  RETURNING id, created_at), \
+                  deliveries AS (INSERT INTO deliveries (event, webhook) SELECT event.id, w.id FROM event, webhooks w \
+                  WHERE w.org = $2 AND (w.actor = ANY($7) OR w.id = ANY($8))) \
+                  SELECT id, created_at FROM event";
+    let (actors, ids) = deliver::webhooks_of(&job.recipients);
     let cooldown = format!("{} milliseconds", duration_ms(&job.def.cooldown).unwrap_or(600_000));
     let stored = sqlx::query_as(insert)
         .bind(job.id)
@@ -220,6 +262,8 @@ async fn fire(state: &AppState, job: &Job, dedup_key: &str, text: &str, metadata
         .bind(text)
         .bind(metadata)
         .bind(cooldown)
+        .bind(actors)
+        .bind(ids)
         .fetch_optional(&state.store.pg)
         .await;
     let event: Option<(i64, DateTime<Utc>)> = match stored {
@@ -229,7 +273,8 @@ async fn fire(state: &AppState, job: &Job, dedup_key: &str, text: &str, metadata
     let Some((event_id, fired_at)) = event else { return };
     let frame = json!({"type": "notification", "event_id": event_id, "notification": job.id, "name": job.def.name,
                        "dedup_key": dedup_key, "text": text, "metadata": metadata, "fired_at": fired_at});
-    deliver::send(state, &job.org, job.recipients.clone(), frame);
+    state.hub.notify(&job.org, &job.recipients, &frame);
+    deliver::waiting();
 }
 
 /// Whatever went wrong, for the account's dev errors: `source` is `notification`, `ref` is its id.

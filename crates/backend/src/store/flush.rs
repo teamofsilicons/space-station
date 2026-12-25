@@ -38,6 +38,8 @@ pub struct Flushed {
 const PAGE: isize = 16;
 /// The smallest bite taken when ClickHouse keeps running out of memory.
 const FLUSH_MIN: usize = 512 << 10;
+/// Refused rows kept for a look, the newest.
+const DEAD_MAX: isize = 1_000;
 /// Failures of one flush before it is given up for a smaller one.
 const TRIES: u32 = 3;
 
@@ -451,14 +453,17 @@ fn halves(from: usize, to: usize) -> Vec<(usize, usize)> {
 
 /// A row ClickHouse refused goes to `dead`, with a `dev_errors` entry for its account.
 async fn quarantine(store: &Store, line: &[u8], flush_id: &str, message: &str) {
-    let dead: Result<usize, _> = store.redis.clone().rpush("dead", line).await;
-    if let Err(e) = dead {
+    if let Err(e) = bury(store, line).await {
         tracing::warn!("a refused row was not kept in dead: {e}");
     }
     if let Ok(head) = serde_json::from_slice::<RowHead>(line) {
         let detail = json!({"cursor": head.cursor, "flush_id": flush_id});
         dev_errors::insert(store, &head.org_id, "flush", &head.record_id, message, detail).await;
     }
+}
+
+async fn bury(store: &Store, rows: impl redis::ToRedisArgs + Send + Sync) -> redis::RedisResult<()> {
+    redis::pipe().rpush("dead", rows).ltrim("dead", -DEAD_MAX, -1).query_async(&mut store.redis.clone()).await
 }
 
 /// Is any of this flush in ClickHouse after all? Asked before giving up on its token.
@@ -475,7 +480,7 @@ async fn finish(store: &Store, flush: Flush) -> Result<(), Fault> {
     let mut redis = store.redis.clone();
     if !flush.dead.is_empty() {
         tracing::warn!("{} unparseable staging rows moved to dead", flush.dead.len());
-        let _: usize = redis.rpush("dead", flush.dead).await?;
+        bury(store, flush.dead).await?;
     }
     let finished: bool = redis::Script::new(FINISH)
         .key("staging")

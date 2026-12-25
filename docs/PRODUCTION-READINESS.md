@@ -6,6 +6,12 @@ Publisher: `si:tos`; Silicon Apps ID: `spacestation`.
 
 The frontend is Next.js (React, TypeScript) built from Silicon UI components, hosted on Vercel. The backend is a native Rust executable on a private EC2 instance with PostgreSQL and Redis. ClickHouse runs on a second private EC2 instance. The stack is `space-station-production` in `us-east-1`.
 
+## Next server — not live
+
+- Migration 0013 adds the `deliveries` table at start and changes nothing that exists.
+- `deploy.py --rollback` cannot restore the server before it by itself: that executable refuses a database with migration 0013. Delete its row from `_sqlx_migrations` first; the table is harmless to the older server, and the migration can run again later. Webhook deliveries still waiting then stay unsent until the newer server is back.
+- Before a deploy, `python3 scripts/check.py` must pass.
+
 ## 0.6.1 — live
 
 Two security fixes on top of 0.6.0: the server refuses every internal address a webhook can name, and window code run from a terminal has no network and cannot reach another process. CLI and crates 0.6.1, Space Window runtime 0.2.2; the browser package stays at 0.2.0.
