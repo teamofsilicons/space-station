@@ -22,6 +22,7 @@ if [ "$ROLE" = api ]; then
   systemctl daemon-reload
 else
   install -D -m 0644 "$here/clickhouse-no-telemetry.xml" /etc/clickhouse-server/config.d/no-telemetry.xml
+  install -D -m 0644 "$here/clickhouse-log-retention.xml" /etc/clickhouse-server/config.d/log-retention.xml
   curl -fsSL https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key | gpg --dearmor --yes -o /usr/share/keyrings/clickhouse-keyring.gpg
   echo 'deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg arch=arm64] https://packages.clickhouse.com/deb lts main' > /etc/apt/sources.list.d/clickhouse.list
   apt-get update
