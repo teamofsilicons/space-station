@@ -98,6 +98,8 @@ jobs:
             apps/web/public/downloads/
             apps/web/public/install.sh
           retention-days: 7
+      # The installer downloads the latest release. Install this one by hand first, then run
+      # `gh release edit vX.Y.Z --latest` to give it to everyone.
       - name: Publish GitHub release
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -112,4 +114,4 @@ jobs:
             apps/web/public/install.sh \
             apps/web/public/downloads/SHA256SUMS \
             apps/web/public/downloads/SHA256SUMS.sig \
-            --generate-notes --verify-tag
+            --generate-notes --verify-tag --latest=false
