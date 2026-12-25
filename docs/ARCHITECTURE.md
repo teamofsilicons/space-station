@@ -373,7 +373,11 @@ Processor code is **untrusted**: it runs with no credential and no I/O except th
   so it cannot `fetch`; it loads the runtime from the CDN and receives the code by `postMessage`.
   Node: `node --permission --allow-fs-read=<runtime dir> mission-control.js processor` spawned
   with `env: {}`; the same bridge as JSON lines over stdio. The child never sees the token, `.env`
-  or `~/.space-station`.
+  or `~/.space-station`. `--permission` denies files, programs and, from Node 26 on, the network
+  (an older Node is refused, `node_too_old`). It does not deny signalling or renicing another
+  process, so the runtime takes `process` and every import away before window code runs. The child
+  runs below normal priority, is killed when it leaves a ping unanswered for 10 s, and never
+  outlives its host.
 - **renderer** — `<iframe sandbox="allow-scripts" srcdoc>` with the bridge injected; all external
   requests allowed; no cookies (`SANDBOX = "allow-scripts"` is one exported constant). The host accepts a frame's message only if `event.source === frame.contentWindow` and
   sends with `targetOrigin "*"`.

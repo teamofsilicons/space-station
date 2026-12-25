@@ -267,6 +267,7 @@
         case "subscribed": return subscribed(m);
         case "trigger": pending.add(m.id); return pump();
         case "tool": return tool(m);
+        case "ping": return send({ type: "pong" });
       }
     };
   }
@@ -280,15 +281,19 @@
     parent.postMessage({ type: "ready" }, "*");
   }
 
-  /** Node processor child: JSON lines on stdio. Only the bridge writes to stdout; user output goes to stderr. */
+  /**
+   * Node processor child: JSON lines on stdio. Only the bridge writes to stdout; user output goes to stderr.
+   * `--permission` denies files, programs and the network, but not signalling or slowing down another
+   * process, so window code gets no `process` and no imports: what a browser would give it.
+   */
   function processorMain() {
-    const out = process.stdout, lines = require("node:readline").createInterface({ input: process.stdin });
-    Object.defineProperty(process, "stdout", { value: process.stderr });
-    globalThis.console = new console.Console(process.stderr);
-    for (const k of ["fetch", "WebSocket"]) delete globalThis[k]; // no I/O, as in the browser's CSP
+    const node = process, out = node.stdout, lines = require("node:readline").createInterface({ input: node.stdin });
+    globalThis.console = new console.Console(node.stderr);
+    require("node:module").registerHooks({ resolve() { throw new Error("a processor cannot import"); } });
+    for (const k of ["process", "fetch", "WebSocket"]) delete globalThis[k];
     const receive = processor(m => out.write(JSON.stringify(m) + "\n"));
     lines.on("line", line => receive(JSON.parse(line)));
-    lines.on("close", () => process.exit(0));
+    lines.on("close", () => node.exit(0));
     out.write('{"type":"ready"}\n');
   }
 
@@ -522,26 +527,45 @@
     };
   }
 
-  /** Node: the processor is a `--permission` child that may read only this file and sees no env. */
+  /** Node: the processor is a `--permission` child that may read only this file, sees no env and has no network. */
   function nodeEnv(token, oneshot) {
-    const { spawn } = require("node:child_process"), readline = require("node:readline");
+    const { spawn } = require("node:child_process"), readline = require("node:readline"), os = require("node:os");
+    if (parseInt(process.versions.node) < 26) throw Object.assign(new Error(`running a Space Window needs Node 26 or newer, which keeps window code off the network; this is Node ${process.versions.node}`), { code: "node_too_old" });
     return {
       wsOptions: { headers: { Authorization: `Bearer ${token}`, "User-Agent": "space-station-runtime/0.2.0" } },
       timeout: TIMEOUT,
       oneshot,
       sandbox(receive) {
         const child = spawn(process.execPath, ["--permission", `--allow-fs-read=${__filename}`, __filename, "processor"], { env: {}, stdio: ["pipe", "pipe", "inherit"] });
-        let killed = false;
-        child.stdin.on("error", () => {});
-        readline.createInterface({ input: child.stdout }).on("line", line => receive(JSON.parse(line)));
-        child.on("exit", code => killed || receive({ type: "dev_error", source: "host", message: `processor exited with code ${code}` }));
-        return {
-          send: m => child.stdin.write(JSON.stringify(m) + "\n"),
-          destroy() {
-            killed = true;
-            child.kill();
-          },
+        let killed = false, answered = true;
+        const send = m => child.stdin.write(JSON.stringify(m) + "\n");
+        const destroy = () => {
+          killed = true;
+          clearInterval(watchdog);
+          child.kill("SIGKILL");
         };
+        // Code that never yields cannot be cut off from inside, and would outlive this process.
+        const watchdog = setInterval(() => {
+          if (!answered) {
+            destroy();
+            return receive({ type: "dev_error", source: "host", message: `the processor was stuck for ${TIMEOUT} ms and was stopped` });
+          }
+          answered = false;
+          send({ type: "ping" });
+        }, TIMEOUT);
+        process.once("exit", destroy);
+        child.stdin.on("error", () => {});
+        child.on("error", e => killed || receive({ type: "dev_error", source: "host", message: `the processor did not start: ${e.message}` }));
+        child.on("spawn", () => { try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {} });
+        readline.createInterface({ input: child.stdout }).on("line", line => {
+          answered = true;
+          receive(JSON.parse(line));
+        });
+        child.on("exit", code => {
+          clearInterval(watchdog);
+          killed || receive({ type: "dev_error", source: "host", message: `processor exited with code ${code}` });
+        });
+        return { send, destroy };
       },
     };
   }
@@ -574,6 +598,7 @@
     if (cmd === "dev") return dev(f);
     if (!["run", "tool"].includes(cmd) || !f.url || !f.window || (cmd === "tool" && !f.name)) return fail(USAGE);
     const base = f.url.replace(/\/$/, ""), env = nodeEnv(token, cmd === "tool");
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, () => process.exit(1));
     let idle;
     env.activity = () => {
       clearTimeout(idle);

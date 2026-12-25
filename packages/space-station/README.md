@@ -229,7 +229,8 @@ node mission-control.js tool --url U --window W --name N [--args JSON]
 node mission-control.js processor                                          # the child; never call it yourself
 ```
 
-`run` and `tool` read `SPACE_STATION_ACCESS_TOKEN` from the environment; `--url` is the server
+`run` and `tool` need Node 26 or newer and refuse an older one with `node_too_old`. They read
+`SPACE_STATION_ACCESS_TOKEN` from the environment; `--url` is the server
 origin. `run` prints every SiliconJSON as one JSON line on stdout (the cached one first) and
 `{"status": …}` / dev-error lines on stderr; it exits 0 after ten minutes without a trigger, 1 when
 the host cannot start or the processor child dies. `tool` seeds from the cached state, runs one
@@ -237,8 +238,9 @@ tool with no init and no subscriptions, prints the result on stdout and exits 0,
 `{"error": {"code", "message"}}` and exits 1.
 
 The processor child is `node --permission --allow-fs-read=<this file> mission-control.js
-processor` with an empty environment: it cannot read any other file, spawn, or load addons and
-workers, and it has no `fetch`/`WebSocket`. It talks to the host over stdio only; its
-`console` and `process.stdout` go to stderr so user code cannot forge bridge messages. Node's
-permission model does not gate raw sockets, so a processor that goes out of its way can open
-one — without any credential.
+processor` with an empty environment: it cannot read any other file, open a connection, spawn, or
+load addons and workers. Window code there has what a browser would give it: no `process`, no
+imports and no `fetch`/`WebSocket`, so it cannot signal or slow down another program either. It
+talks to the host over stdio only; its `console` goes to stderr. The child runs below normal
+priority, is stopped when it blocks for more than 10 seconds (`run` and `tool` then exit 1), and
+ends with its host. It can still use one processor core and memory while it runs.

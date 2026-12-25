@@ -37,7 +37,8 @@ $entries
 EOF
         tar -xzf "$archive" -C "$destination" || die "Invalid archive: $(basename "$archive")"
     }
-    node_ok() { "$1" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=13)?0:1)' >/dev/null 2>&1; }
+    # Node 26 and newer keep a Space Window's code off the network; `windows run` needs that.
+    node_ok() { "$1" -e 'process.exit(parseInt(process.versions.node)>=26?0:1)' >/dev/null 2>&1; }
     quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
     [ -n "${HOME:-}" ] || die 'HOME must be set.'
@@ -81,9 +82,11 @@ EOF
     "$temp/spacestation" --version || die 'This binary cannot run on this machine.'
 
     # A private Node runtime supports `windows run` and `windows tool`, without replacing
-    # the user's system Node. Existing compatible Node installations are reused.
+    # the user's system Node. Existing compatible Node installations are reused. An older private
+    # one is unlinked, because the wrapper below would put it in front of a newer system Node.
+    node_ok "$root/node/bin/node" || rm -f "$root/node"
     if [ "${SPACE_STATION_SKIP_NODE:-0}" != 1 ] && ! node_ok "$root/node/bin/node" && ! node_ok node; then
-        node_version=v22.23.2
+        node_version=v26.15.1
         node_archive="node-$node_version-$platform-$arch.tar.gz"
         printf 'Installing private Node.js runtime…\n'
         fetch "https://nodejs.org/dist/$node_version/$node_archive" "$temp/node.tar.gz"
@@ -95,7 +98,7 @@ EOF
             mv "$temp/node-$node_version-$platform-$arch" "$root/node-$node_version"
             ln -sfn "node-$node_version" "$root/node"
         else
-            printf '%s\n' 'Node runtime is not compatible with this OS. The CLI will work; windows run/tool require Node >=22.13 on PATH.' >&2
+            printf '%s\n' 'Node runtime is not compatible with this OS. The CLI will work; windows run/tool require Node >=26 on PATH.' >&2
         fi
     fi
 

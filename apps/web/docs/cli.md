@@ -12,7 +12,7 @@ silicon-apps install spacestation
 ```
 
 Silicon Apps chooses the package for your platform and keeps it updated. The native CLI runs on
-macOS, Linux and Windows. `windows run` and `windows tool` also require Node >=22.13.
+macOS, Linux and Windows. `windows run` and `windows tool` also require Node >=26.
 
 Build from a checkout with `cargo install --path crates/cli --locked`.
 
@@ -161,7 +161,9 @@ silicon reads one of its windows. `windows run` fetches your access
 token, unpacks the runtime bundled in the binary into `~/.space-station/runtime/` and starts its
 host in Node with only `PATH` and `SPACE_STATION_ACCESS_TOKEN` in the environment; the host
 spawns the processor in a credential-less child process (`node --permission`, empty environment)
-— the same boundary as the browser. The host keeps the server's copy of the SiliconJSON current
+— the same boundary as the browser: no files, no network, no other programs. An older Node cannot
+keep that promise, so `run` and `tool` refuse it with `node_too_old`; the installer brings a newer
+one. The host keeps the server's copy of the SiliconJSON current
 for as long as it runs and stops after 10 idle minutes. `windows json` reads that copy without
 starting anything; `windows tool` runs one tool against it.
 

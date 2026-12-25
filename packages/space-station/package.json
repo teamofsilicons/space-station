@@ -13,6 +13,9 @@
   "bin": {
     "space-station-dev": "bin/space-station-dev.js"
   },
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
   "files": [
     "mission-control.js",
     "bin/",

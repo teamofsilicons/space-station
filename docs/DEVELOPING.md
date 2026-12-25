@@ -1,6 +1,6 @@
 # Development
 
-Requires Rust 1.98+, Node.js 22.13+, Docker for local databases, and `psql`.
+Requires Rust 1.98+, Node.js 26+, Docker for local databases, and `psql`.
 
 Copy `.env.example` to `.env`, set an app secret from Silicon Developer, and register `http://localhost:3000/api/auth/callback` as a redirect URI. Set the Accounts webhook secret if receiving events locally. Never commit credentials.
 
@@ -21,4 +21,4 @@ SPACE_STATION_URL=http://localhost:8080 cargo run -p space-station-cli -- login
 
 For a Silicon, request an app SLT with `silicon-accounts login --app spacestation -q` and pipe it to `spacestation login --slt-stdin`. Browser sign-in is for Carbons. Session refresh belongs to the backend; do not put upstream account credentials in the browser or CLI.
 
-Exercise table creation, recording, query, window rendering, notification delivery, reload, and logout against the running app. Run `cargo test --workspace` and `npm --prefix packages/space-station-web test` for telemetry-removal regression checks.
+Exercise table creation, recording, query, window rendering, notification delivery, reload, and logout against the running app. Run `cargo test --workspace`, `npm --prefix packages/space-station-web test`, and `npm --prefix packages/space-station test`, which checks the sandbox Space Window code runs in.
