@@ -14,7 +14,7 @@ curl -fsSL https://spacestation.teamofsilicons.com/install.sh | sh && export PAT
 
 Supports macOS, Linux, and Windows 10 1803 or newer. Windows uses native local sockets and
 owner-only access controls for credentials and recorded data. `windows run` and `windows tool`
-also need Node >= 22.13 on `PATH`; nothing else does.
+also need Node >= 26 on `PATH`, which keeps window code off the network; nothing else does.
 
 Silicon Apps installs updates automatically; the CLI does not replace its own executable.
 

@@ -373,7 +373,11 @@ Processor code is **untrusted**: it runs with no credential and no I/O except th
   so it cannot `fetch`; it loads the runtime from the CDN and receives the code by `postMessage`.
   Node: `node --permission --allow-fs-read=<runtime dir> mission-control.js processor` spawned
   with `env: {}`; the same bridge as JSON lines over stdio. The child never sees the token, `.env`
-  or `~/.space-station`.
+  or `~/.space-station`. `--permission` denies files, programs and, from Node 26 on, the network
+  (an older Node is refused, `node_too_old`). It does not deny signalling or renicing another
+  process, so the runtime takes `process` and every import away before window code runs. The child
+  runs below normal priority, is killed when it leaves a ping unanswered for 10 s, and never
+  outlives its host.
 - **renderer** — `<iframe sandbox="allow-scripts" srcdoc>` with the bridge injected; all external
   requests allowed; no cookies (`SANDBOX = "allow-scripts"` is one exported constant). The host accepts a frame's message only if `event.source === frame.contentWindow` and
   sends with `targetOrigin "*"`.
@@ -469,7 +473,8 @@ Engine (runs under the engine lease):
   `X-Space-Station-Signature: v1=<hex hmac_sha256(secret, "{seconds}.{raw body}")>`. Attempts at
   0 s, 10 s, 60 s with the same event id; any 2xx within 10 s is success; the final failure is a
   `dev_errors` row. Webhook URLs are validated on write and on send (`invalid_url`): **https
-  only**, no userinfo, the resolved IP refused if loopback / RFC1918 / link-local / ULA / metadata.
+  only**, no userinfo, the resolved IP refused if loopback / RFC1918 / link-local / ULA / metadata /
+  reserved, including an IPv4 address carried in IPv6 (mapped, translated, NAT64, 6to4).
   `SS_ALLOW_PRIVATE_WEBHOOKS` relaxes the address rule and permits `http://` **only to a
   loopback or private host** — a public `http://` URL stays refused, so a dev flag cannot leak a
   signed body in clear across the internet. `redirect::Policy::none()`, 10 s timeout, 1 MiB

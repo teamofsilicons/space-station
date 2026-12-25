@@ -3,7 +3,7 @@
 //! is where `@silicon` recipients land, set with PUT and dropped with DELETE. Secrets are sealed
 //! and shown once. `validate_url` and `sign` are what the notification engine uses on every send.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use axum::Router;
@@ -193,27 +193,39 @@ pub async fn validate_url(url: &str, allow_private: bool) -> Result<Vetted, ApiE
     Ok(Vetted { url: parsed.to_string(), host: parsed.host_str().unwrap_or_default().to_owned(), addrs })
 }
 
-/// Loopback, RFC 1918, CGNAT, link-local (with the cloud metadata address), ULA, unspecified,
-/// multicast, broadcast, and IPv4-mapped forms of those.
+/// Loopback, RFC 1918, CGNAT, link-local (with the cloud metadata address), ULA, site-local,
+/// "this network" (0/8), benchmarking (198.18/15), IETF protocol (192.0.0/24), multicast, broadcast
+/// and reserved. An IPv4 address carried inside IPv6 (mapped, translated, compatible, NAT64, 6to4)
+/// is judged as the IPv4 address it reaches. Local-use NAT64 (64:ff9b:1::/48) is refused whole:
+/// where its IPv4 sits depends on a prefix length only the network's operator knows.
 fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            v4.is_loopback()
+            let [a, b, c, _] = v4.octets();
+            a == 0
+                || a >= 224
+                || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
                 || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (18..20).contains(&b))
+                || (a, b, c) == (192, 0, 0)
         }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let carried = match s {
+                [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0, 0, 0, 0, 0xffff, 0, hi, lo] | [0x2002, hi, lo, ..] => {
+                    Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+                }
+                _ => v6.to_ipv4(),
+            };
             v6.is_loopback()
-                || v6.is_unspecified()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
                 || v6.is_multicast()
-                || v6.to_ipv4_mapped().is_some_and(|v4| is_private(IpAddr::V4(v4)))
+                || s[0] & 0xffc0 == 0xfec0
+                || s[..3] == [0x64, 0xff9b, 1]
+                || carried.is_some_and(|v4| is_private(IpAddr::V4(v4)))
         }
     }
 }
@@ -224,4 +236,79 @@ pub fn sign(secret: &str, ts: i64, body: &[u8]) -> String {
     message.push(b'.');
     message.extend_from_slice(body);
     format!("v1={}", crypto::hmac_sha256_hex(secret.as_bytes(), &message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn accepted(host: &str) -> bool {
+        validate_url(&format!("https://{host}/hook"), false).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn internal_addresses_are_refused_in_every_spelling() {
+        let mut reached = Vec::new();
+        for host in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "0.1.2.3",
+            "192.0.0.170",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "localhost",
+            "[::]",
+            "[::1]",
+            "[fd00:ec2::254]",
+            "[fe80::1]",
+            "[fec0::1]",
+            "[ff02::1]",
+            "[::ffff:10.0.0.1]",
+            "[::7f00:1]",
+            "[::ffff:0:a9fe:a9fe]",
+            "[64:ff9b::a9fe:a9fe]",
+            "[64:ff9b:1::a9fe:a9fe]",
+            "[64:ff9b:1:0:a:0:100:0]",
+            "[64:ff9b:1::5db8:d822]",
+            "[2002:a9fe:a9fe::1]",
+        ] {
+            if accepted(host).await {
+                reached.push(host);
+            }
+        }
+        assert!(reached.is_empty(), "a webhook could reach {reached:?}");
+    }
+
+    #[tokio::test]
+    async fn public_addresses_are_accepted() {
+        for host in [
+            "93.184.216.34",
+            "100.128.0.1",
+            "172.32.0.1",
+            "192.0.1.1",
+            "198.20.0.1",
+            "223.255.255.1",
+            "[2606:4700:4700::1111]",
+            "[::ffff:93.184.216.34]",
+            "[64:ff9b::5db8:d822]",
+            "[2002:5db8:d822::1]",
+        ] {
+            assert!(accepted(host).await, "{host} is public");
+        }
+    }
+
+    #[tokio::test]
+    async fn development_allows_internal_addresses_and_nothing_else() {
+        assert!(validate_url("https://[64:ff9b::a9fe:a9fe]/hook", true).await.is_ok());
+        assert!(validate_url("http://127.0.0.1:4747/hook", true).await.is_ok());
+        assert!(validate_url("http://93.184.216.34/hook", true).await.is_err());
+    }
 }

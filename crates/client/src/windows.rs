@@ -20,7 +20,7 @@ use crate::{Error, Space};
 /// outside the crate.
 pub(crate) const RUNTIME: &str = include_str!("../runtime/mission-control.js");
 
-const NO_NODE: &str = "`node` was not found; running a window needs Node >= 22.13 (https://nodejs.org)";
+const NO_NODE: &str = "`node` was not found; running a window needs Node >= 26 (https://nodejs.org)";
 
 /// One line from a running processor. JSON data and diagnostics stay separate so a caller can
 /// pipe the data into another program without status messages appearing among its records.
