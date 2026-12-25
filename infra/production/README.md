@@ -1,5 +1,7 @@
 # Native production deployment
 
+Last updated: 2026-12-26
+
 Frontend: https://spacestation.teamofsilicons.com (Next.js, Vercel).
 API: https://backend.spacestation.teamofsilicons.com (Rust executable under systemd).
 
@@ -22,6 +24,21 @@ The application intentionally accepts processor JavaScript and renderer HTML in 
 version uploads. Its dedicated WAF counts common body-content rules that would reject this
 code, while retaining IP reputation, request rate and other common checks. SQL is independently
 restricted by the backend, and processors and renderers run in separate sandboxes.
+
+## What is here
+
+| File | What it does |
+|---|---|
+| `template.py`, `stack.json` | The AWS stack, and the JSON it produces. Change the first and write the second again |
+| `deploy.py` | Builds the backend, uploads it, and installs it on the API host |
+| `install-backend.sh` | On the API host: swaps the executable, checks health, puts the old one back if it fails |
+| `setup-native.sh`, `configure-native.py`, `operations.py` | On both hosts: packages, configuration, services, logs, backups |
+| `ssm.py` | Runs a script on one host |
+| `verify-backup.sh` | Proves that the newest backup can be restored |
+| `clickhouse-*.xml` | ClickHouse without crash reports, and how long its own logs are kept |
+| `test_no_telemetry.py` | Checks that nothing here reports to anybody, and that `stack.json` is current |
+
+Settings of the backend are listed in [its README](../../crates/backend/README.md).
 
 ## Deploy
 
@@ -131,3 +148,12 @@ The app ID is `spacestation`, authored by `si:tos`. Manage catalog details and r
 - Runtime: `SILICON_ACCOUNTS_URL`, `SILICON_ACCOUNTS_APP_ID`, `SILICON_ACCOUNTS_APP_SECRET`, and `SILICON_ACCOUNTS_WEBHOOK_SECRET`.
 
 Credentials live in AWS Secrets Manager and the root-readable runtime environment. After changing the secret, refresh that file before restarting the API. Do not print tokens or copy credentials into SSM command text. Use `silicon-accounts app webhook deliveries` to inspect delivery status and `app webhook replay --failed` to retry after a receiver repair.
+
+## Things that surprise people
+
+- A new value in Secrets Manager does nothing by itself, and neither does a normal deploy. `deploy.py --setup` writes it
+  to `/etc/space-station/runtime.env`.
+- `deploy.py` ships the checkout as it is. Uncommitted changes go too; the release is then marked `-dirty`.
+- Database migrations run when the new backend starts. `--rollback` changes the executable, not the database.
+- `ssm.py` reads `.local/production-outputs.json`, which `deploy.py` writes, and must be run from the repository root.
+- A merge to `main` puts the website live, but never the backend.

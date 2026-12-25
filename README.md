@@ -51,7 +51,11 @@ The Rust library exposes every operation. The CLI is a shell over it; the browse
 - `crates/backend`: Axum API, Accounts integration, SQL guard, ingestion, live views, and notifications.
 - `apps/web`: Next.js (React) frontend built from [Silicon UI](https://ui.teamofsilicons.com) components, and public docs.
 - `packages/`: the Space Window runtime and its dev server, and the browser capture package.
-- `infra/production`: native AWS deployment; `infra/apps`: Silicon Apps publishing.
+- `infra/production`: native AWS deployment; `infra/apps`: Silicon Apps publishing; `infra/local`: development databases.
+- `scripts`: running, checking and releasing it from your machine.
+
+Each of these folders has a README that says how its code works, how to run it and what surprises people. When you change
+code in a folder, update its README and its "Last updated" date.
 
 ## Development and production
 

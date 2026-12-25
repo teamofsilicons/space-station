@@ -1,5 +1,7 @@
 # space-station-cli
 
+Last updated: 2026-12-26
+
 `spacestation` is Space Station from the terminal — account tables, space windows, notifications,
 webhooks, keys, queries and the ingest daemon, under one binary.
 
@@ -69,6 +71,7 @@ spacestation tables ls
 spacestation tables get orders
 spacestation tables create orders    # prints the table key once
 spacestation tables rotate orders                          # prints the new key once
+spacestation tables retire orders                          # stop taking records; `restore` reopens it
 spacestation tables rm orders                              # the records go too
 spacestation tables overview --window 5h
 
@@ -173,3 +176,26 @@ so a local stack is one variable:
 ```sh
 SPACE_STATION_URL=http://localhost:8080 spacestation auth <slt>
 ```
+
+## How the code works
+
+- `src/main.rs` is the whole command tree. Each command reads its arguments, calls one method of the library and hands
+  the answer to `out`. To add a capability, add it to `crates/client` first.
+- `src/out.rs` is what the terminal shows: columns, JSON, one-time secrets, errors and exit codes.
+- `src/store.rs` reads and writes `auth.json` under a lock.
+
+```sh
+cargo run -p space-station-cli -- tables ls
+cargo test -p space-station                  # the CLI has no tests of its own; the library has
+```
+
+The default server address is `DEFAULT_URL` in `crates/client/src/lib.rs`; links to the docs are constants at the top of
+`src/main.rs`. In the home are the saved sessions (`accounts/`), the unpacked window runtime (`runtime/`) and the
+records waiting to be sent (`spool/`).
+
+Things that surprise people:
+
+- Changing the server address looks like being signed out: every address has its own sign-ins.
+- An API key or access token in the environment is used instead of the saved session, by every command that needs an
+  account.
+- Releases use the `cli` build profile, which makes a smaller program than `release`.

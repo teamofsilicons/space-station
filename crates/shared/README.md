@@ -1,5 +1,7 @@
 # space-station-shared
 
+Last updated: 2026-12-26
+
 The pieces every [Space Station](https://github.com/teamofsilicons/space-station) crate agrees
 on: the limits, the ingest wire format, the shapes of secrets, and the sanitizer that keeps a
 record inside those limits. Nothing here does I/O.
@@ -29,5 +31,20 @@ assert!(secrets::find_secret("// leftover: apikey-0123456789abcdef0123456789abcd
   secrets, plus `find_secret`, the scanner that refuses window code carrying any of them or a Silicon Accounts
   credential (STKs, refresh tokens, app secrets, and JWTs).
 - `sanitize` — the middle cut, the `[FILETYPE:SIZE]` replacement, and the record size check.
+
+## How the code works
+
+Each name above is one file in `src/`. The client uses them before sending and the server uses them again when it
+receives, so a limit changed here changes on both sides. There are no settings, no addresses and no stored data.
+
+```sh
+cargo test -p space-station-shared
+```
+
+Things that surprise people:
+
+- Programs that were built earlier keep the old numbers. The server accepts records of up to 264 KB although the
+  library stops at 256 KB, to leave room for the marks the sanitizer adds.
+- `packages/space-station-web` is JavaScript and has its own copies of these limits.
 
 MIT.
