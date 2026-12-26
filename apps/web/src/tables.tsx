@@ -24,7 +24,7 @@ export function Tables() {
   const shown = useStore(showing);
   const retired = shown === "retired";
   const tables = useApi<Table[]>(retired ? "/tables?retired=true" : "/tables", 15_000);
-  const { period, of, missing, data: activity } = useActivity();
+  const { period, of, missing, data: activity } = useActivity(retired ? [] : tables.data?.map((t) => t.id));
   const [query, setQuery] = useState("");
   const [asking, setAsking] = useState<Question>();
   const [rotated, setRotated] = useState<{ table: string; key: string }>();

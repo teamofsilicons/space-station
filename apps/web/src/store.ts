@@ -16,4 +16,7 @@ export function store<T>(value: T): Store<T> {
     subscribe: (fn) => (listeners.add(fn), () => void listeners.delete(fn)),
   };
 }
+/** Whether this browser tab is on screen. */
+export const onScreen = store(typeof document === "undefined" || !document.hidden);
+if (typeof document !== "undefined") document.addEventListener("visibilitychange", () => onScreen.set(!document.hidden));
 export const useStore = <T,>(s: Store<T>) => useSyncExternalStore(s.subscribe, s.get, s.get);

@@ -62,7 +62,7 @@ function Overview() {
   const tables = useTables().data;
   const windows = useWindows().data;
   const errors = useApi<DevError[]>("/dev-errors", 15_000).data;
-  const { data: activity, period, missing, held, of } = useActivity();
+  const { data: activity, period, missing, held, of } = useActivity(tables?.map((t) => t.id));
   if (!tables || !windows || !errors || (!activity && !missing)) return <Loading lines={8} />;
 
   const active = activity?.tables || [];

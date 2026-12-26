@@ -9,9 +9,11 @@ import { store } from "./store";
 import { TabContext } from "./tab";
 
 type State = { data?: unknown; error?: Error };
-type Entry = { state: State; text?: string; at: number; fails: number; passing?: boolean; loading?: Promise<void>; timer?: ReturnType<typeof setTimeout>; polls: Map<symbol, number>; followers: Set<() => void> };
+type Entry = { state: State; text?: string; at: number; fails: number; passing?: boolean; old?: boolean; loading?: Promise<void>; timer?: ReturnType<typeof setTimeout>; polls: Map<symbol, number>; followers: Set<() => void> };
 
 const SLOWEST = 60_000;
+/** How soon after an answer the next one is worth asking for. */
+export const GAP = 2000;
 const entries = new Map<string, Entry>();
 const entryOf = (path: string) => {
   let e = entries.get(path);
@@ -32,6 +34,7 @@ const answered = (yes: boolean) => {
 /** Asks for a path now, or joins the request already on its way. */
 export function load(path: string): Promise<void> {
   const e = entryOf(path);
+  if (!e.loading) e.old = false;
   return (e.loading ??= api<unknown>(path)
     .then(
       (data) => {
@@ -62,10 +65,17 @@ export function load(path: string): Promise<void> {
 function plan(path: string, wait?: number) {
   const e = entryOf(path);
   clearTimeout(e.timer);
-  const every = e.polls.size ? Math.min(...e.polls.values()) : e.fails && e.passing && e.followers.size ? 3000 : 0;
+  const every = e.polls.size ? Math.min(...e.polls.values(), e.old ? GAP : Infinity) : e.fails && e.passing && e.followers.size ? 3000 : 0;
   if (!every || document.hidden) return;
   const due = e.fails ? Math.min(SLOWEST, every * 2 ** e.fails) * (0.5 + Math.random() / 2) : every;
   e.timer = setTimeout(() => load(path), Math.max(0, wait ?? e.at + due - Date.now()));
+}
+
+/** The backend said that what a path answers has changed: it is asked again, but not all the time. */
+export function changed(path: string) {
+  const e = entryOf(path);
+  e.old = true;
+  if (!e.loading) plan(path);
 }
 
 if (typeof document !== "undefined") document.addEventListener("visibilitychange", () => entries.forEach((_, path) => plan(path)));

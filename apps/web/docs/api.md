@@ -56,7 +56,8 @@ JSON string — `cursor`, `event_ts_ms`, `registered_ts_ms`, and any `count()`, 
 
 ## Sending records
 
-`POST /ingest` needs no credential but each record's table key, which can only write.
+`POST /ingest` needs no credential but each record's table key, which can only write. Send what you have
+as one batch, of any tables: a hundred records in one request cost little more than one.
 
 ```sh
 curl https://backend.spacestation.teamofsilicons.com/api/ingest -H 'content-type: application/json' -d '{
@@ -66,6 +67,10 @@ curl https://backend.spacestation.teamofsilicons.com/api/ingest -H 'content-type
     "key": "table-orders-…",
     "metadata": {"record_id": "0d0c6a54-5a4e-4a43-8f0e-2f6f0f6f9a11", "event_ts_ms": 1725000000000, "context": 0},
     "record": {"id": "A-1", "amount": 9.5}
+  }, {
+    "key": "table-refunds-…",
+    "metadata": {"record_id": "6b1c2f0e-7f7d-4b52-9c39-5b0a3c7d8e22", "event_ts_ms": 1725000001000, "context": 0},
+    "record": {"id": "A-1", "reason": "too small"}
   }]
 }'
 ```
@@ -137,4 +142,13 @@ Everything else answers `401 unauthorized` to an API key.
 The mission-control socket authenticates with the cookie or an `sscli-` / `spacewindow-` bearer
 — API keys cannot open it. A closed socket with code `4401` means the
 credential was refused, `4403` no access; both mean *this credential, this actor*, so reconnecting
-with the same one will not help.
+with the same one will not help. After any other code, such as `1012` when a server is replaced, connect and
+subscribe again, after a pause that grows and is not the same for everybody.
+
+To show new records, subscribe to their table and query when a `trigger` arrives, instead of asking every few seconds:
+
+```
+→ {"type": "subscribe", "id": "orders", "triggers": [{"table": "orders"}]}
+← {"type": "subscribed", "id": "orders", "watermarks": {"orders": 130}}
+← {"type": "trigger", "id": "orders"}
+```
