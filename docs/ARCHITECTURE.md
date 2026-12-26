@@ -243,7 +243,10 @@ and only those, run as the admin with the account as a bound parameter.
 
 At most four user queries run at once and two per account, so inserts and merges always have room;
 one that waits 8 s for its turn is refused with `503 busy`. The backend sends `SQL_org=<account storage namespace>` as a URL parameter on every `ss_query` request and no other
-settings; it appends ` FORMAT JSONEachRow`. The rewrite is the mirage; the row policy is the
+settings; it appends ` FORMAT JSONEachRow`. Every request also carries `wait_end_of_query=1` and
+`buffer_size=1048576`, which are parameters of ClickHouse's HTTP interface and not settings, so they are
+open to `ss_query`: an answer starts only when it is whole, kept in memory up to 1 MB and in a temporary
+file beyond that. A limit met half way is thus an error status with ClickHouse's reason. The rewrite is the mirage; the row policy is the
 boundary. ClickHouse is spoken to over HTTP with `reqwest`. JSON paths come back as `Dynamic`;
 docs tell users to cast (`record.price::Float64 > 5`), that 64-bit integers inside `record`
 arrive as JSON numbers (send large ids as strings), and that key order is not preserved.

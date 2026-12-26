@@ -34,9 +34,9 @@ def ingest(*entries):
     return call("POST", "/ingest", {"batch_id": str(uuid.uuid4()), "records": entries})
 
 
-def notification(app, table, sql, where=None, recipients=(), schedule=None):
+def notification(app, table, sql, where=None, recipients=(), schedule=None, delay="1ms"):
     triggers = [{"table": table, **({"where": where} if where else {})}, *([{"schedule": schedule}] if schedule else [])]
-    definition = {"name": "check", "triggers": triggers, "sql": sql, "delay": "1ms", "cooldown": "1ms"}
+    definition = {"name": "check", "triggers": triggers, "sql": sql, "delay": delay, "cooldown": "1ms"}
     code, made = call("POST", "/notifications", {"def": definition, "recipients": list(recipients)}, app)
     assert code == 201, made
     return made["id"]
@@ -124,7 +124,16 @@ def backlog():
     until(lambda: any(e["dedup_key"] == "99" for e in events(app, id)), 10)
     seen = sorted(int(e["dedup_key"]) for e in events(app, id))
     told = errors(app, id)
-    return seen == [n for n in range(25) if n != 12] + [99] and len(told) == 1, f"{len(seen)} of 25 events, {len(told)} dev errors for the one no answer can hold"
+    # The same when ClickHouse is well into its answer before that is too much, as it is with big records.
+    id = notification(app, "metrics", "SELECT toString(record.n) AS dedup_key, record.pad::String AS text, map('a', 'b') AS metadata FROM metrics", delay="6s")
+    for part in range(3):
+        ingest(*[entry(app["keys"][4], {"n": 30 * part + n, "pad": "x" * 250_000}) for n in range(30)])
+    big = lambda: int(postgres(f"SELECT count(*) FROM notification_events WHERE notification = '{id}'"))
+    until(lambda: big() >= 90, 40)
+    code, answer = call("POST", "/query", {"sql": "SELECT record.pad AS pad FROM metrics"}, app)
+    why = answer["error"]["message"] if code == 400 else ""
+    good = seen == [n for n in range(25) if n != 12] + [99] and len(told) == 1 and big() == 90 and "TOO_MANY_ROWS_OR_BYTES" in why
+    return good, f"{len(seen)} of 25 events, {len(told)} dev errors for the one no answer can hold; {big()} of 90 big ones; as a query {code} {why[:90]}"
 
 
 def stored():
@@ -256,9 +265,9 @@ def main():
     for app in APPS:
         app["token"] = "spacewindow-" + uuid.uuid4().hex
         postgres(f"UPDATE access_tokens SET token_hash = encode(sha256('{app['token']}'), 'hex') WHERE org = '{app['org']}'")
-    # Only the first few leave each other alone: the others reload the notifications, restart the server
+    # Only the first two leave each other alone: the others reload the notifications, restart the server
     # or fill a store.
-    groups = [triggers, half, backlog], [probe], [stored], [loading], [keys], [refused], [memory], [webhooks]
+    groups = [triggers, half], [backlog], [probe], [stored], [loading], [keys], [refused], [memory], [webhooks]
     results = {}
     def one(check):
         try:
