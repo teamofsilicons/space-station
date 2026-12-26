@@ -13,6 +13,8 @@ use redis::{RedisResult, Script};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::news::CHANNEL;
+
 /// The most one script carries, and the most one `staging` element holds.
 const GROUP: usize = 4 << 20;
 pub const BLOB: usize = 1 << 20;
@@ -30,6 +32,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// ClickHouse is away, until it has the first one. A group holding repeats is not staged: the
 /// answer is their positions, and the caller tries again without them. `{-1}` means full;
 /// with nothing left in `staging` that is the ids' doing, and the ones older than five minutes go.
+/// Rows that find `staging` empty are announced: the flusher may be in another copy, and waits.
 static SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         "local first = 4 + ARGV[3] \
@@ -54,6 +57,7 @@ static SCRIPT: LazyLock<Script> = LazyLock::new(|| {
          local bytes = 0 \
          for i = 4, first - 1 do redis.call('RPUSH', KEYS[1], ARGV[i]) bytes = bytes + #ARGV[i] end \
          redis.call('INCRBY', KEYS[2], bytes) \
+         if redis.call('LLEN', KEYS[1]) == first - 4 then redis.call('PUBLISH', KEYS[4], '[\"Staged\"]') end \
          for i = first, #ARGV, 1000 do \
            redis.call('SADD', 'dedup:' .. now, unpack(ARGV, i, math.min(i + 999, #ARGV))) \
          end \
@@ -146,7 +150,13 @@ async fn commit(redis: &mut ConnectionManager, group: &[Batch]) -> RedisResult<V
     while !rows.is_empty() {
         let blobs = pack(rows.iter().map(|(_, line)| line.json.as_str()));
         let mut call = SCRIPT.key("staging");
-        call.key("staging:bytes").key("dedup:oldest").arg(STAGED_MAX).arg(REDIS_MAX).arg(blobs.len()).arg(blobs);
+        call.key("staging:bytes")
+            .key("dedup:oldest")
+            .key(CHANNEL)
+            .arg(STAGED_MAX)
+            .arg(REDIS_MAX)
+            .arg(blobs.len())
+            .arg(blobs);
         for (_, line) in &rows {
             call.arg(line.id.as_bytes().as_slice());
         }

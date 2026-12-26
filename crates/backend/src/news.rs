@@ -23,6 +23,8 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum News {
+    /// Rows wait in `staging`, which was empty. The script that put them there says so.
+    Staged,
     /// Rows are queryable. The flusher's last script says so in one step with trimming them.
     Flushed(Vec<Flushed>),
     /// Frames for every open socket of `recipients`.
@@ -113,6 +115,7 @@ async fn follow(state: &AppState) -> redis::RedisResult<()> {
 
 fn hear(state: &AppState, news: &News) {
     match news {
+        News::Staged => state.store.stager.landed.notify_one(),
         News::Flushed(landed) => triggers::landed(state, landed),
         News::Fired { org, recipients, frames } => state.hub.notify(org, recipients, frames),
         News::Notifications => engine::changed(),
@@ -127,6 +130,7 @@ fn hear(state: &AppState, news: &News) {
             state.visible.forget_if(|_| true);
             state.accounts.sessions.forget_if(|_| true);
             state.accounts.tokens.forget_if(|_| true);
+            state.store.stager.landed.notify_one();
             state.store.watermarks.doubt();
             state.triggers.look_again();
             engine::changed();

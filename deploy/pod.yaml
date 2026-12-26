@@ -22,6 +22,7 @@ env:
   SILICON_ACCOUNTS_BACKEND_URL: Where Accounts answers, https://backend.accounts.teamofsilicons.com
   SILICON_ACCOUNTS_APP_ID: Our name at Accounts, spacestation
   DATABASE_CONNECTIONS: The most connections of one copy to PostgreSQL, 5 when it is not set
+  TOKIO_WORKER_THREADS: Threads that answer requests, 2 when it is not set
   RUST_LOG: How much is logged, info when it is not set
 secrets:
   - DATABASE_URL
@@ -32,7 +33,7 @@ secrets:
   - SILICON_ACCOUNTS_APP_SECRET
   - SILICON_ACCOUNTS_WEBHOOK_SECRET
   - SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS  # only while the one above is being replaced
-optional: [DATABASE_CONNECTIONS, RUST_LOG, SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS]
+optional: [DATABASE_CONNECTIONS, TOKIO_WORKER_THREADS, RUST_LOG, SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS]
 calls: [accounts]
 size: { cpu: 100m, memory: 128Mi, memory_limit: 256Mi }
 max_request_mb: 8            # a batch of records

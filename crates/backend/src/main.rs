@@ -17,8 +17,17 @@ const GRACE: Duration = Duration::from_secs(5);
 /// `migrate` waits for stores that are still starting, but whoever runs it wants an answer.
 const MIGRATE_WITHIN: Duration = Duration::from_secs(300);
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// A pod sees every core of its machine and may use a part of one: two threads unless told otherwise.
+const THREADS: usize = 2;
+
+fn main() -> ExitCode {
+    let threads = std::env::var("TOKIO_WORKER_THREADS").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    let runtime = runtime.worker_threads(threads.unwrap_or(THREADS)).enable_all().build();
+    runtime.expect("the system gives a process its threads").block_on(run())
+}
+
+async fn run() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let logs = tracing_subscriber::fmt().with_env_filter(filter);
     if std::io::stdout().is_terminal() {

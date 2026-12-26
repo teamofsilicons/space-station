@@ -198,7 +198,8 @@ While it is away the server takes records in and keeps them in Redis.
 taken in; neither ClickHouse nor Accounts being away makes a copy unready, or all would be at once. `/api/health` also asks ClickHouse.
 
 **Flusher** (`backend::store::flush`). As soon as records are staged, and at most once a second
-unless 16 MB wait: read the head of `staging`, build one `INSERT … FORMAT JSONEachRow`, assigning
+unless 16 MB wait (the script that puts something into an empty `staging` announces it, so an idle
+flusher sleeps; it looks by itself every 10 s, for the sake of versions that do not): read the head of `staging`, build one `INSERT … FORMAT JSONEachRow`, assigning
 `registered_ts_ms = now` and `cursor` from a per (org, table) counter. Every counter is seeded in
 one read when this process takes the lease, at `watermark + 10000`, or 1 for a table ClickHouse
 holds no row for; until that read succeeds nothing is flushed and rows stay in Redis. Each drain

@@ -44,6 +44,10 @@ const DEAD_MAX: isize = 1_000;
 /// Failures of one flush before it is given up for a smaller one.
 const TRIES: u32 = 3;
 
+const INTERVAL: Duration = Duration::from_millis(FLUSH_INTERVAL_MS);
+/// How often an empty `staging` is looked at all the same: a version that announces nothing may run beside this one.
+const UNTOLD: Duration = Duration::from_secs(10);
+
 /// `flushing` is written and given up only under the lease it was decided under. Whoever was frozen
 /// since would otherwise mark, and later trim, records that others have staged in the meantime.
 const MARK: &str = "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end\n\
@@ -251,19 +255,19 @@ pub async fn run(store: Store, mut lease: Lease, mut stop: watch::Receiver<bool>
         };
         let started = tokio::time::Instant::now();
         let (failed, wait) = match flusher.step(term).await {
-            Ok(true) => continue,
-            Ok(false) => (false, Duration::from_millis(FLUSH_INTERVAL_MS)),
+            Ok(Next::More) => continue,
+            Ok(Next::Later) => (false, INTERVAL),
+            Ok(Next::Told) => (false, UNTOLD),
             Err(e) => {
                 tracing::warn!("flush failed, retrying: {e}");
-                (true, Duration::from_secs(1))
+                (true, INTERVAL)
             }
         };
-        // Records that arrive after a quiet second are flushed at once. The sleep in between is
-        // for the ones another process staged, which nothing here announces.
+        // Records that arrive after a quiet second are flushed at once.
         tokio::select! {
             _ = flusher.store.stager.landed.notified(), if !failed => {
                 tokio::select! {
-                    _ = tokio::time::sleep_until(started + wait) => {}
+                    _ = tokio::time::sleep_until(started + INTERVAL) => {}
                     _ = stop.changed() => {}
                 }
             }
@@ -273,6 +277,15 @@ pub async fn run(store: Store, mut lease: Lease, mut stop: watch::Receiver<bool>
         }
     }
     flusher.store.watermarks.leave();
+}
+
+/// When to look at `staging` again.
+enum Next {
+    More,
+    /// It was not empty, so what came since was not announced.
+    Later,
+    /// It was, and whoever puts something in says so.
+    Told,
 }
 
 struct Flusher {
@@ -285,8 +298,8 @@ struct Flusher {
 }
 
 impl Flusher {
-    /// Lands the interrupted flush if there is one, else the next bite; `true` when more waits.
-    async fn step(&mut self, term: Uuid) -> Result<bool, Fault> {
+    /// Lands the interrupted flush if there is one, else the next bite.
+    async fn step(&mut self, term: Uuid) -> Result<Next, Fault> {
         let mut redis = self.store.redis.clone();
         if self.term != Some(term) {
             self.store.watermarks.take().await?;
@@ -300,7 +313,7 @@ impl Flusher {
             Some(json) => rebuild(&self.store, &json).await?,
             None => match prepare(&self.store, term, self.bite).await? {
                 Some(flush) => flush,
-                None => return Ok(false),
+                None => return Ok(Next::Told),
             },
         };
         let more = flush.bytes + BLOB >= self.bite;
@@ -321,7 +334,7 @@ impl Flusher {
         self.failures = 0;
         self.bite = (self.bite * 2).min(FLUSH_BYTES);
         finish(&self.store, flush).await?;
-        Ok(more)
+        Ok(if more { Next::More } else { Next::Later })
     }
 }
 

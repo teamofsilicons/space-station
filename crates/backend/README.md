@@ -88,6 +88,7 @@ working folder.
 | `SILICON_ACCOUNTS_APP_ID`, `_APP_SECRET`, `_WEBHOOK_SECRET` | This app at Silicon Accounts |
 | `SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS` | The old webhook secret, while it is being replaced |
 | `PORT` | 8080 unless set |
+| `TOKIO_WORKER_THREADS` | Threads that answer requests, 2 unless set |
 | `SS_ALLOW_PRIVATE_WEBHOOKS` | Development only: allows webhooks on private networks |
 
 The three addresses are also flags: `--spacestation-url`, `--spacestation-backend-url`, `--accounts-backend-url`. Their
