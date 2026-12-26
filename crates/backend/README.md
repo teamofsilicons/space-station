@@ -58,7 +58,7 @@ All under `/api`. There is no OpenAPI file; requests and answers are described i
 ```sh
 python3 scripts/dev.py start                 # databases, backend on 8080 and website on 3000
 cargo test -p space-station-backend          # needs no database
-python3 scripts/check.py                     # a private server with real stores, about four minutes
+python3 scripts/check.py                     # a private server with real stores, about five minutes
 ```
 
 `examples/load.rs` is the load generator that `scripts/load.py` runs. See [the scripts](../../scripts/README.md).

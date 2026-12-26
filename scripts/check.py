@@ -4,7 +4,7 @@
     python3 scripts/check.py                    # builds this checkout
     python3 scripts/check.py --binary PATH      # or checks a server you have
 
-Starts the private stack of scripts/load.py, runs every check and prints a table. About four minutes.
+Starts the private stack of scripts/load.py, runs every check and prints a table. About five minutes.
 """
 import argparse, concurrent.futures, http.server, json, os, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 
@@ -65,6 +65,10 @@ def redis(*args):
 
 def postgres(sql):
     return subprocess.run([load.PGBIN / "psql", "-tA", load.DB, "-c", sql], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def clickhouse(sql):
+    urllib.request.urlopen(f"http://127.0.0.1:{load.CH}/?user=dev&password=dev&database=space_station", sql.encode()).read()
 
 
 SIMPLE = "SELECT toString(record.n) AS dedup_key, 'x' AS text, map('n', toString(record.n)) AS metadata FROM events"
@@ -189,6 +193,35 @@ def loading():
     return took is not None, f"the first event {took and round(took, 1)} s after they could be"
 
 
+def deleted():
+    """A deleted table pauses the notifications that read it and takes its records along, not those of a new one."""
+    app = APPS[3]
+    make = lambda id: call("POST", "/tables", {"id": id}, app)[1]["key"]
+    rows = lambda id: [int(r["n"]) for r in call("POST", "/query", {"sql": f"SELECT record.n::Int64 AS n FROM {id} ORDER BY n"}, app)[1].get("rows") or []]
+    deletes = lambda mode: clickhouse(f"ALTER TABLE records MODIFY SETTING lightweight_mutation_projection_mode = '{mode}'")
+    for id in ("lost", "gone"):
+        ingest(entry(make(id), {"n": 1}))
+        until(lambda: rows(id), 8)
+    # Only the row goes, as when the server stops right after that: the next table with the id cleans up.
+    postgres(f"DELETE FROM tables WHERE org = '{app['org']}' AND id = 'lost'")
+    ingest(entry(make("lost"), {"n": 2}))
+    until(lambda: rows("lost") == [2], 20)
+    ids = [notification(app, "gone", SIMPLE), notification(app, "events", SIMPLE.replace("events", "gone")), notification(app, "events", SIMPLE)]
+    # ClickHouse refuses to delete until the new table has a record of its own.
+    deletes("throw")
+    assert call("DELETE", "/tables/gone", app=app)[0] == 204
+    seen = [(call("GET", f"/notifications/{id}", app=app)[1]["enabled"], errors(app, id)) for id in ids]
+    ingest(entry(make("gone"), {"n": 2}))
+    until(lambda: len(rows("gone")) == 2, 8)
+    both = rows("gone")
+    deletes("rebuild")
+    until(lambda: rows("gone") == [2], 80)
+    time.sleep(5)  # for the other one of the two that try again
+    lost, left, told, why = rows("lost"), rows("gone"), errors(app, "gone"), ["paused: table gone was deleted"]
+    good = seen == [(False, why), (False, why), (True, [])] and both == [1, 2] and lost == left == [2] and len(told) == 1
+    return good, f"on, and why not: {seen}; records {both}, then {left}; {len(told)} dev errors for the delete; {lost} after one that never ran"
+
+
 class Receiver(http.server.BaseHTTPRequestHandler):
     status, got = 500, []
 
@@ -267,7 +300,7 @@ def main():
         postgres(f"UPDATE access_tokens SET token_hash = encode(sha256('{app['token']}'), 'hex') WHERE org = '{app['org']}'")
     # Only the first two leave each other alone: the others reload the notifications, restart the server
     # or fill a store.
-    groups = [triggers, half], [backlog], [probe], [stored], [loading], [keys], [refused], [memory], [webhooks]
+    groups = [triggers, half], [backlog], [probe], [stored], [loading], [deleted], [keys], [refused], [memory], [webhooks]
     results = {}
     def one(check):
         try:
