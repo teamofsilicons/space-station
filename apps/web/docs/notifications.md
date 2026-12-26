@@ -75,7 +75,8 @@ in the last hour") and scheduled summaries — anything snapshot-shaped:
 
 A trigger that arrives while the notification is already running re-arms it for one more run
 after the current one. A SQL error leaves the cursors where they were and is written to the dev
-errors (Option+Shift+D on any tab of the account, `spacestation errors` in the CLI).
+errors (Option+Shift+D on any tab of the account, `spacestation errors` in the CLI). When the server
+could not reach one of its databases, it tries again every minute.
 
 ## dedup_key and cooldown
 
@@ -85,7 +86,8 @@ dropped silently. Once a candidate passes it is appended to the event log and de
 Events are append-only and count as read the moment they are stored; there is no unread state.
 
 Rows that are not `{dedup_key: non-empty string ≤ 256 bytes, text: string, metadata: object}`
-are bad rows: nothing is sent and a dev error is recorded.
+are bad rows: nothing is sent and a dev error is recorded. So is a row with a NUL character (`char(0)`) in
+one of the three.
 
 ## Recipients and subscribing
 
