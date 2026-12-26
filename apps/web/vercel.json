@@ -1,6 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "nextjs",
+  "git": { "deploymentEnabled": { "next/pods": false } },
   "env": { "NEXT_TELEMETRY_DISABLED": "1" },
   "build": { "env": { "NEXT_TELEMETRY_DISABLED": "1" } },
   "installCommand": "npm ci",
