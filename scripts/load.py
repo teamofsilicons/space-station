@@ -63,12 +63,15 @@ def services(d):
                         "--logfile", d / "redis.log"], check=True)
     if not up_(CH):
         (d / "ch").mkdir(exist_ok=True)
+        # On Linux ClickHouse counts its whole cgroup as its own memory. In production it has a host to
+        # itself; here Redis, PostgreSQL and the backend are in the same one, so it must count only itself.
         (d / "ch/config.xml").write_text(f"""<clickhouse>
  <logger><level>warning</level><log>{d}/ch.log</log><errorlog>{d}/ch.err.log</errorlog></logger>
  <listen_host>127.0.0.1</listen_host><http_port>{CH}</http_port><path>{d}/ch/data/</path><tmp_path>{d}/ch/tmp/</tmp_path>
  <user_directories><users_xml><path>{d}/ch/users.xml</path></users_xml><local_directory><path>{d}/ch/access/</path></local_directory></user_directories>
  <default_profile>default</default_profile><default_database>default</default_database>
  <max_server_memory_usage>{CH_RAM}</max_server_memory_usage><mark_cache_size>268435456</mark_cache_size>
+ <memory_worker_use_cgroup>0</memory_worker_use_cgroup>
  <query_log><database>system</database><table>query_log</table><flush_interval_milliseconds>2000</flush_interval_milliseconds></query_log>
  <custom_settings_prefixes>SQL_</custom_settings_prefixes></clickhouse>""")
         (d / "ch/users.xml").write_text("""<clickhouse><profiles><default><max_threads>2</max_threads></default></profiles>
