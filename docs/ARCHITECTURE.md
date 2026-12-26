@@ -466,10 +466,11 @@ Engine (runs under the engine lease):
   `dev_errors` row and passed over. Cron runs `sql`
   unrestricted. Docs: *with table triggers the sql sees only rows newer than the notification's
   cursors; use a schedule trigger for snapshot-style checks*;
-- on create, and on `enabled` false → true, `cursors` are reset to the current watermarks. On boot
-  or lease acquisition every enabled notification of an active account owner whose cursors are below the watermarks is
-  checked over `(cursor, watermark]` and scheduled, also when that check fails; a cron notification whose
-  `last_cron_at` skipped an occurrence runs once;
+- on create, and on `enabled` false → true, `cursors` are reset to the current watermarks. On boot,
+  lease acquisition or a change of any definition they are loaded, again and again until Postgres
+  answers, and every enabled notification of an active account owner whose cursors are below the
+  watermarks is checked over `(cursor, watermark]` and scheduled, also when that check fails; a cron
+  notification whose `last_cron_at` skipped an occurrence runs once;
 - each row must be `{dedup_key: non-empty string ≤ 256 bytes, text: string, metadata: object}` without
   a NUL character, which Postgres cannot store; anything else is a bad row (`dev_errors`, nothing sent). The **shape is also checked at save
   time**: create and PUT plan the SQL and refuse a select list that cannot produce those

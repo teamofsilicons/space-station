@@ -19,6 +19,7 @@ use super::cron::Cron;
 use super::{Def, SHAPE, deliver, duration_ms};
 use crate::http::{ApiError, AppState};
 use crate::query::Restrict;
+use crate::store::patiently;
 use crate::{dev_errors, query, sql};
 
 /// A definition, or a subscription, changed here. The engine is one process (it runs under the
@@ -55,12 +56,12 @@ async fn supervise(state: AppState) {
     let (mut lease, mut stop) = (state.lease.clone(), state.stop.clone());
     let mut fleet = None;
     loop {
-        match (lease.held(), fleet.is_some()) {
-            (true, false) => fleet = Some(spawn_all(&state).await),
-            (false, true) => stand_down(&mut fleet).await,
-            _ => {}
+        if !lease.held() {
+            stand_down(&mut fleet).await;
         }
         tokio::select! {
+            // Loads for as long as it takes; dropped before it is done, it has started nobody.
+            loaded = spawn_all(&state), if lease.held() && fleet.is_none() => fleet = Some(loaded),
             _ = lease.changed() => {}
             _ = CHANGED.notified() => stand_down(&mut fleet).await,
             _ = stop.changed() => break,
@@ -89,10 +90,8 @@ async fn spawn_all(state: &AppState) -> Fleet {
     let (generation, leaving) = watch::channel(());
     let sql = "SELECT n.id, n.org, n.recipients, n.cursors, n.last_cron_at, v.def FROM notifications n \
                JOIN notification_versions v ON v.id = n.current_version JOIN account_owners o ON o.namespace=n.org AND o.active WHERE n.enabled";
-    let rows: Vec<Loaded> = sqlx::query_as(sql).fetch_all(&state.store.pg).await.unwrap_or_else(|e| {
-        tracing::error!("notifications could not be loaded: {e}");
-        Vec::new()
-    });
+    let rows: Vec<Loaded> =
+        patiently("The list of notifications", || sqlx::query_as(sql).fetch_all(&state.store.pg)).await;
     let workers = rows
         .into_iter()
         .filter_map(|(id, org, recipients, cursors, last_cron_at, def)| {
@@ -223,8 +222,7 @@ async fn run(state: &AppState, job: &mut Job, whole: bool) -> Result<bool, ApiEr
     let (mut delta, mut widest, mut more) = (BTreeMap::new(), 0, false);
     for (table, _) in job.def.tables().filter(|_| !whole) {
         let from = job.cursors.get(table).copied().unwrap_or(0);
-        // If this cannot be read now, neither can the query, which says why.
-        let end = state.store.watermarks.get(&job.org, table).await.unwrap_or(from);
+        let end = state.store.watermarks.get(&job.org, table).await?;
         let to = end.min(from.saturating_add(job.span));
         (widest, more) = (widest.max(to.saturating_sub(from)), more || to < end);
         delta.insert(table.to_owned(), Restrict { from: Some(from), to: Some(to) });

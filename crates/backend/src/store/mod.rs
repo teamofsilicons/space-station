@@ -52,7 +52,10 @@ impl Store {
 }
 
 /// `start` until it works, a little later each time, with a line in the log for every failure.
-async fn patiently<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(what: &str, start: impl Fn() -> F) -> T {
+pub async fn patiently<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
+    what: &str,
+    start: impl Fn() -> F,
+) -> T {
     let mut wait = Duration::from_secs(1);
     loop {
         match start().await {
