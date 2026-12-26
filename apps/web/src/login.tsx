@@ -78,7 +78,7 @@ export function LoginButtons(p: { next: string }) {
     <div className="login-ways">
       {others.map((account) => (
         <Button key={account.context_id} size="lg" variant="secondary" disabled={pending} onClick={() => select(account)}>
-          Continue as {account.actor}
+          {`Continue as ${account.actor}`}
         </Button>
       ))}
       <Button size="lg" disabled={pending} onClick={start}>

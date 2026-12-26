@@ -55,7 +55,7 @@ export function Drawer(p: { close: () => void; runErrors: RunErrors }) {
             />
             {all.length > shown && (
               <Button variant="secondary" size="sm" onClick={() => setShown(shown + PAGE)}>
-                Show {Math.min(PAGE, all.length - shown)} more
+                {`Show ${Math.min(PAGE, all.length - shown)} more`}
               </Button>
             )}
           </>

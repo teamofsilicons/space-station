@@ -143,7 +143,7 @@ function Records({ table, visible, perSecond, period }: { table: Table; visible:
         <div className="records">
           {fresh > 0 && !following && !where && (
             <Button variant="soft" size="sm" className="fresh" onClick={() => (setOpen(undefined), read(0))}>
-              Show {count(fresh)} new {fresh === 1 ? "record" : "records"}
+              {`Show ${count(fresh)} new ${fresh === 1 ? "record" : "records"}`}
             </Button>
           )}
           {!rows ? (

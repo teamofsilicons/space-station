@@ -122,7 +122,7 @@
   .rows > li > * { display: flex; min-height: var(--control-height-lg); align-items: center; gap: var(--space-group); padding: var(--space-related) var(--space-group); color: var(--foreground); }
   .rows > li > a:hover { background: var(--surface-muted); text-decoration: none; }
   .rows svg { flex: none; color: var(--text-muted); }
-  .rows span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rows > li > * > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rows small { flex: none; }
 
   /* Home */

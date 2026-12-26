@@ -94,7 +94,7 @@ function Session() {
       <Notice title="This page belongs to another account" text={`You are signed in as ${me.id}. Choose the page's account to open it; the others stay signed in.`}>
         <LoginButtons next={path} />
         <ButtonLink variant="ghost" href={`/a/${me.uuid}`}>
-          Go to {me.id}
+          {`Go to ${me.id}`}
         </ButtonLink>
       </Notice>
     );
