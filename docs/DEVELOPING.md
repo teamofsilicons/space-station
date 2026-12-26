@@ -29,7 +29,7 @@ Exercise table creation, recording, query, window rendering, notification delive
 
 | Job | What it runs |
 |---|---|
-| `rust` | `cargo fmt --check` and `cargo test --workspace` on Linux |
+| `rust` | `cargo fmt --check`, `cargo test --workspace` and `infra/production/test_no_telemetry.py` on Linux |
 | `clients` | The tests of the shared crate, the library and the CLI on macOS and Windows, with Rust 1.89, the oldest they support |
 | `server` | `scripts/check.py`: the server against PostgreSQL 16, Redis 7 and ClickHouse 26.8, on ARM Linux as in production |
 | `website` | `npm run check` and `npm run build` in `apps/web` |
