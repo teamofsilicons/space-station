@@ -7,7 +7,7 @@ export type RunError = { source: string; message: string; detail: unknown };
 
 export type HostOptions = {
   runtimeUrl: string;
-  api: { base: string; headers?: Record<string, string> };
+  api: { base: string; headers?: Record<string, string>; credentials?: RequestCredentials };
   ws: string;
   window: { id: string; name: string; version: { name: string; processor: string; renderer: string } | null };
   code?: { processor: string; renderer: string };

@@ -30,12 +30,14 @@ assert!(secrets::find_secret("// leftover: apikey-0123456789abcdef0123456789abcd
 - `secrets` — minting, hashing and parsing table keys, access tokens, API keys and webhook
   secrets, plus `find_secret`, the scanner that refuses window code carrying any of them or a Silicon Accounts
   credential (STKs, refresh tokens, app secrets, and JWTs).
+- `endpoints` — every teamofsilicons.com address the Rust programs use, and how a flag, a variable or a saved
+  setting replaces one. Only `https` is accepted, except for this machine.
 - `sanitize` — the middle cut, the `[FILETYPE:SIZE]` replacement, and the record size check.
 
 ## How the code works
 
 Each name above is one file in `src/`. The client uses them before sending and the server uses them again when it
-receives, so a limit changed here changes on both sides. There are no settings, no addresses and no stored data.
+receives, so a limit changed here changes on both sides. Nothing is stored.
 
 ```sh
 cargo test -p space-station-shared

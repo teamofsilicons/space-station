@@ -23,29 +23,29 @@ The npm commands disable Next.js telemetry before it starts. Vercel also disable
 
 | Name | Meaning |
 |---|---|
-| `SS_BACKEND_URL` | The backend that `/api` leads to: `http://localhost:8080` in development, the production backend in a build |
-| `NEXT_PUBLIC_WS_URL` | Address of the live socket, if it is not the usual one |
+| `SILICON_SPACESTATION_BACKEND_URL` | The backend that browsers call: `http://localhost:8080` in development, else the hosted one |
 | `NEXT_DIST_DIR` | Gives a second server or build in this folder its own output |
 
-The backend address is in `next.config.ts`, the socket's in `lib/api.ts`, and links for people in `src/site/pages.ts`.
-A build keeps the addresses it was built with: set `SS_BACKEND_URL` for `npm run build`, not only for `npm run start`.
+Every address is in `lib/endpoints.ts`. The site's server reads the backend's address when it serves the station, so one
+build works with any backend: set it for `npm run start`. The public pages' links are fixed when the site is built.
 
 ## Deployment
 
 A merge to `main` puts the site live through Vercel.
 The Vercel project's root directory must be `apps/web`, with the Next.js framework; `vercel.json` supplies the build settings.
 
-`next.config.ts` proxies `/api/*` to the backend and sets the response headers. Cookies are HttpOnly and Secure
-in production. `SS_COOKIE_DOMAIN=spacestation.teamofsilicons.com` on the backend shares
-the application session with the direct WebSocket host and permits CLI login to return
-through the frontend. Login-state cookies remain restricted to `/api/auth`. WebSockets use `NEXT_PUBLIC_WS_URL` when supplied, otherwise the production backend
-(or `ws://localhost:8080/api/ws` locally).
+The browser calls the backend at its own address, over HTTP and WebSocket; nothing under this site leads there. The
+session is an HttpOnly cookie of the backend's host alone, which no script and no other host sees, and the backend lets
+only the address in its `SILICON_SPACESTATION_URL` use it. Both addresses must belong to one site (`example.com` and
+`backend.example.com`), or browsers keep the cookie back. Sign-in opens in a window that ends at `/signed-in.html`,
+which tells the page how it went.
 
 ## How it is served
 
-Every page is a static file on the CDN. `src/app/(site)` is the public site. The signed-in app, the station, is one
-page, `src/pages/station.tsx`; `next.config.ts` serves it at `/open`, at `/a/…`, and at `/` for whoever carries the
-session cookie. It is a Pages Router page because that router ships less JavaScript and leaves the address to us. It
+`src/app/(site)` is the public site, static files on the CDN. The signed-in app, the station, is one
+page, `src/pages/station.tsx`; `next.config.ts` serves it at `/open`, at `/a/…`, and at `/` for whoever signed in here,
+which the cookie `ss_here` says and nothing else. The server only adds the backend's address, and Vercel's CDN keeps the
+result until the next deployment. It is a Pages Router page because that router ships less JavaScript and leaves the address to us. It
 reads `location` and asks the API for everything else.
 
 What a signed-in home needs before it can be used stays under 170 KB of gzipped JavaScript. The rest waits its turn:
@@ -79,11 +79,12 @@ SLT. Switching accounts performs a full navigation and requires the selected con
 ## Where data is kept
 
 All records and settings are in the backend. The browser keeps the open tabs, the sidebar and the colour scheme in
-`localStorage`, and the session in a cookie that scripts cannot read.
+`localStorage`. The session is a cookie of the backend's host that scripts cannot read; `ss_here` only says that somebody
+signed in here.
 
 ## Things that surprise people
 
-- `/` is two pages: the public site for strangers, the station for whoever has a session cookie. `next.config.ts` decides.
+- `/` is two pages: the public site for strangers, the station for whoever has the cookie `ss_here`. `next.config.ts` decides.
 - `public/mission-control.js` is a copy that the build renews, and it is committed because a Vercel build may not see
   `packages/`. Commit it when the runtime changes.
 - `public/downloads` and `public/install.sh` are made by a release (`scripts/package-cli-release.py`). Do not edit them.

@@ -160,7 +160,7 @@ failures leave the stored session intact.
 
 | variable | default | meaning |
 |---|---|---|
-| `SPACE_STATION_URL` | `https://backend.spacestation.teamofsilicons.com` | the Space Station origin (`/api` is appended) |
+| `SILICON_SPACESTATION_BACKEND_URL` | `https://backend.spacestation.teamofsilicons.com` | the Space Station to use: `https`, or this machine |
 | `SILICON_HOME` | — | when set, the base home is `$SILICON_HOME/.space-station` |
 | `SPACE_STATION_HOME` | — | compatibility alias, used when `SILICON_HOME` is unset |
 | `SPACE_STATION_PROFILE` | `default` | independent saved account context |
@@ -174,8 +174,14 @@ An empty variable is the same as an unset one. Nothing here reads a `.env` file 
 so a local stack is one variable:
 
 ```sh
-SPACE_STATION_URL=http://localhost:8080 spacestation auth <slt>
+SILICON_SPACESTATION_BACKEND_URL=http://localhost:8080 spacestation auth <slt>
 ```
+
+Another Space Station is chosen with `--spacestation-backend-url <url>`, else that variable, else
+`spacestation config set spacestation-backend-url <url>`, which the daemon and every program that
+records on this machine follow too. Each address keeps its own sign-ins. `config ls` shows what is
+in use. `SPACE_STATION_URL`, the variable of 0.6 and earlier, is refused so that nothing goes to the
+wrong server.
 
 ## How the code works
 
@@ -189,13 +195,13 @@ cargo run -p space-station-cli -- tables ls
 cargo test -p space-station                  # the CLI has no tests of its own; the library has
 ```
 
-The default server address is `DEFAULT_URL` in `crates/client/src/lib.rs`; links to the docs are constants at the top of
-`src/main.rs`. In the home are the saved sessions (`accounts/`), the unpacked window runtime (`runtime/`) and the
-records waiting to be sent (`spool/`).
+Every address is in `crates/shared/src/endpoints.rs`. In the home are the saved settings (`config.json`), the saved
+sessions (`accounts/`), the unpacked window runtime (`runtime/`) and the records waiting to be sent (`spool/`).
 
 Things that surprise people:
 
 - Changing the server address looks like being signed out: every address has its own sign-ins.
+- There is no flag for another Accounts. The CLI never calls Accounts; its server does.
 - An API key or access token in the environment is used instead of the saved session, by every command that needs an
   account.
 - Releases use the `cli` build profile, which makes a smaller program than `release`.

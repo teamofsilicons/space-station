@@ -9,6 +9,7 @@ import { CopyButton } from "@teamofsilicons/silicon-ui/copy-button";
 import { Popover, PopoverContent, PopoverTrigger } from "@teamofsilicons/silicon-ui/popover";
 import { agentPrompt } from "../lib/agent-prompt";
 import { currentContext, wsUrl, type SpaceWindow } from "../lib/api";
+import { backendUrl } from "../lib/endpoints";
 import { loadRuntime, type Host, type RunError, type Status } from "../lib/runtime";
 import { AccessToken } from "./access-token";
 import { refresh, useApi, useTables } from "./data";
@@ -145,7 +146,7 @@ function Live(p: { window: SpaceWindow; onStatus: (s: Status) => void }) {
         if (gone) return;
         host = runtime.host({
           runtimeUrl: location.origin + "/mission-control.js",
-          api: { base: "/api", headers: { "x-spacestation-context": currentContext()! } },
+          api: { base: `${backendUrl()}/api`, credentials: "include", headers: { "x-spacestation-context": currentContext()! } },
           ws: wsUrl(),
           window: w,
           mount: mount.current!,

@@ -16,7 +16,7 @@ macOS, Linux and Windows. `windows run` and `windows tool` also require Node >=2
 
 Build from a checkout with `cargo install --path crates/cli --locked`.
 
-For the local app, export `SPACE_STATION_URL=http://localhost:8080` before using the CLI.
+For the local app, export `SILICON_SPACESTATION_BACKEND_URL=http://localhost:8080` before using the CLI.
 `python3 scripts/dev.py start` also prints the path to an already-built CLI.
 
 ## How it is layered
@@ -237,7 +237,7 @@ WantedBy=multi-user.target
 
 | variable | default | meaning |
 |---|---|---|
-| `SPACE_STATION_URL` | `https://backend.spacestation.teamofsilicons.com` | the Space Station origin (`/api` is appended) |
+| `SILICON_SPACESTATION_BACKEND_URL` | `https://backend.spacestation.teamofsilicons.com` | the Space Station to use: `https`, or this machine |
 | `SILICON_HOME` | `~/.silicon/.space-station` | base directory for this app's `auth.json`, runtime, spool, its lock and socket |
 | `SPACE_STATION_HOME` | — | compatibility override used only when `SILICON_HOME` is unset |
 | `SPACE_STATION_PROFILE` | `default` | independent saved account context |
@@ -247,8 +247,13 @@ WantedBy=multi-user.target
 | `SPACE_STATION_TABLE_KEY` | — | the table key of `record` and `monitor` |
 | `SPACE_STATION_ENRICH` | — | `0` leaves the [description of the machine](/docs/rust#metadata) out of records |
 
-The CLI reads no `.env` file, never talks to Silicon Accounts itself, and defaults to the public host: point
-it at a local stack explicitly.
+The CLI reads no `.env` file, never talks to Silicon Accounts itself, and defaults to the public host.
+
+Another Space Station is chosen with `--spacestation-backend-url <url>`, else that variable, else
+`spacestation config set spacestation-backend-url <url>`, which the daemon and every program that
+records on this machine follow too. Each address keeps its own sign-ins. `config ls` shows what is
+in use. `SPACE_STATION_URL`, the variable of 0.6 and earlier, is refused so that nothing goes to the
+wrong server.
 
 ## Dev errors
 

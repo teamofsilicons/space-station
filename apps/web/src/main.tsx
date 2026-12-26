@@ -11,6 +11,13 @@ import { Mark } from "./icons";
 import { later } from "./ui";
 import { Workspace } from "./workspace";
 
+/** Whether `/` shows the station or the public site is decided by this cookie (next.config.ts). It says nothing else. */
+function remember(me: Me | null) {
+  document.cookie = `ss_here=1; Path=/; Max-Age=${me ? 400 * 86_400 : 0}; SameSite=Lax${location.protocol === "https:" ? "; Secure" : ""}`;
+  if (!me && location.pathname === "/") location.replace("/"); // signed out: the public site is there now
+  return me;
+}
+
 /** Who is signed in; null for nobody. Checks that overlap share one request, since the first `/me` fixes the page's account. */
 let checking: Promise<Me | null> | undefined;
 const whoAmI = () =>
@@ -19,6 +26,7 @@ const whoAmI = () =>
       if (e.status === 401) return null;
       throw e;
     })
+    .then(remember)
     .finally(() => (checking = undefined)));
 if (typeof window !== "undefined") whoAmI().catch(() => {});
 
@@ -37,7 +45,7 @@ Router.ready(() => {
   Router.beforePopState(() => false);
 });
 
-/** The page is one static file, the same for everyone: what depends on this browser starts after it. */
+/** The page is the same for everyone: what depends on this browser starts after it. */
 const never = () => () => {};
 export function Station() {
   return useSyncExternalStore(never, () => true, () => false) ? <Session /> : <Splash />;

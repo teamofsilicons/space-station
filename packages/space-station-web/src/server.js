@@ -3,9 +3,9 @@
 // answer, so that the browser deletes only what is really stored. It keeps nothing itself. Batches
 // that arrive together travel together, so a busy site is a few requests a second, not hundreds.
 
+import { backendUrl } from './endpoints.js';
 import { uuid } from './util.js';
 
-const DEFAULT_URL = 'https://backend.spacestation.teamofsilicons.com';
 const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const MAX_CONTEXTS = 64; // Space Station's limits for one request, the second one halved
 const MAX_COMBINED = 4 * 1024 * 1024;
@@ -290,10 +290,11 @@ function checkOrigin(request, origins) {
 
 /** The route: `export const POST = collect({ tables: { analytics: key, events: key } })`. */
 export function collect({
-  url = globalThis.process?.env?.SPACE_STATION_URL || DEFAULT_URL, tables = {}, origins = [],
+  url, tables = {}, origins = [],
   ip = 'truncated', geo = true, enrich, maxBytes = 2 * 1024 * 1024, timeoutMs = 10_000, fetch: send = fetch,
   onError = (error) => console.error(`[space-station] ${error.message}`),
 } = {}) {
+  const ingest = `${backendUrl(url)}/api/ingest`;
   let quietUntil = 0; // an outage is worth a line now and then, not one per request
   const report = (message) => {
     if (Date.now() < quietUntil) return;
@@ -305,7 +306,7 @@ export function collect({
   async function deliver(batch) {
     let answer;
     try {
-      answer = await send(`${String(url).replace(/\/$/, '')}/api/ingest`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(batch), signal: AbortSignal.timeout(timeoutMs) });
+      answer = await send(ingest, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(batch), signal: AbortSignal.timeout(timeoutMs) });
       const body = await answer.json().catch(() => undefined);
       if (answer.ok && body?.batch_id === batch.batch_id) {
         const rejected = body.rejected ?? [];

@@ -3,6 +3,7 @@
 import { CodeXml } from "lucide-react";
 import { ButtonLink } from "@teamofsilicons/silicon-ui/button-link";
 import { Chip } from "@teamofsilicons/silicon-ui/chip";
+import { BACKEND } from "../../../../lib/endpoints";
 import { loadDocs } from "../../../docs-content";
 import { Closing, SiteFooter } from "../../../site/footer";
 import { SiteNav } from "../../../site/nav";
@@ -47,7 +48,7 @@ cat event.json | spacestation record -`,
     "HTTP",
     "Use it from any language. There’s no local copy, so keep the batch and send it again if the call fails. The same record_id sent twice is stored once.",
     "/docs/api",
-    `curl https://spacestation.teamofsilicons.com/api/ingest --json @- <<EOF
+    `curl ${BACKEND}/api/ingest --json @- <<EOF
 { "batch_id": "$(uuidgen)", "records": [{
     "key": "$SPACE_STATION_TABLE_KEY",
     "metadata": { "record_id": "$(uuidgen)", "event_ts_ms": $(date +%s)000 },

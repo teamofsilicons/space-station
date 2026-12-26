@@ -333,7 +333,7 @@ per_s, lag_ms, counts}]}`, busiest first and only tables that received something
 sixty seconds and `lag_ms`, event to registration, over this minute and the one before. One read per account and
 window a second, however many ask.
 
-WS `/api/ws/mission-control` — auth decided at upgrade from `Cookie: ss_session` (with the
+WS `/api/ws/mission-control` — auth decided at upgrade from the session cookie (with the
 Origin rule) or `Authorization: Bearer <spacewindow-…|sscli-…>`; the credential is re-validated when
 its 60 s cache entry expires at the next message; failure closes with `4401`; `4403` for no
 access. Liveness is protocol ping/pong (20 s).
@@ -434,7 +434,7 @@ list, the CLI prints Node's.
 
 ### `space-station-dev` (same package, `bin`)
 
-Reads `.env` (`SPACE_STATION_URL`, `SPACE_STATION_ACCESS_TOKEN`), binds `127.0.0.1:4747` only,
+Reads `.env` (`SILICON_SPACESTATION_BACKEND_URL`, `SPACE_STATION_ACCESS_TOKEN`), binds `127.0.0.1:4747` only,
 serves the identical host page with `./processor.js` + `./renderer.html` (reload on change), and
 is the only thing that opens HTTP/WS to the backend, injecting the bearer. Every request and
 upgrade requires `Host ∈ {localhost:4747, 127.0.0.1:4747}` and, for the WS and mutating calls,
@@ -502,13 +502,17 @@ Engine (runs under the engine lease):
 
 ## HTTP API
 
+Every address is spelled out in one file per codebase, `crates/shared/src/endpoints.rs`, `apps/web/lib/endpoints.ts` and `packages/space-station-web/src/endpoints.js`, and is changed by a flag, else a variable, else a saved setting, without a new build. Programs and browsers call `backend.spacestation`; `spacestation` serves only pages, from Vercel, and the backend serves none. The backend calls Silicon Accounts at `SILICON_ACCOUNTS_BACKEND_URL` and reads where its sign-in page is from `/.well-known/openid-configuration` there. A session belongs to the Accounts address it was made with; another address asks for a new sign-in and is never sent an older token.
+
+Browser sessions are `__Host-` cookies of the backend's host. Cross-origin calls are allowed to exactly one address, `SILICON_SPACESTATION_URL`, and whatever changes something with a cookie must carry it as `Origin`.
+
 All application paths begin with `/api`. Authentication uses `/auth/login`, `/auth/callback`, `/auth/session`, `/auth/contexts`, `/auth/context`, and `/auth/logout`. `/me` describes the active account. Silicon browser sign-in posts `{slt, browser: true, identity_kind: "silicon"}` to `/auth/session` and receives cookies; direct CLI sign-in posts `{slt}` and receives `session_token`. Accounts webhooks arrive at `/api/accounts/webhook`. JSON responses are compressed when the client accepts it. Resource paths are implicit account scope: `/tables`, `/windows`, `/notifications`, `/webhooks`, `/api-keys`, `/access-token`, `/query`, and `/dev-errors`. WebSocket routes use the same authenticated account or table-key scope.
 
 The SQL guard rewrites only permitted table references and the ClickHouse row policy independently confines query execution to the account's storage partition. No client-provided account handle selects a different owner's data.
 
 ## Frontend and runtime
 
-The frontend is a Next.js app built from Silicon UI's React components (the `@teamofsilicons/silicon-ui` package). Every page is a static file on the CDN: the public site and docs, and one page for the signed-in workspace, which runs in the browser and is served at `/open`, `/a/…`, and at `/` to whoever carries the session cookie. The workspace has Tables, Space Windows, Notifications, and Settings, and a home that shows what is arriving from `GET /api/tables/activity`. A table shows its records, how many arrive, and *where they come from*: the countries, devices, versions, hosts and pages of what arrived lately, read from `metadata`. One mission-control socket serves the whole workspace, so a notification appears wherever the reader is. Each API path is polled once however many tabs show it, only while one of them is visible, with growing uneven pauses while it fails. Account context changes invalidate cached resource state. Only terminal session errors return the user to sign-in; network and server errors remain retryable.
+The frontend is a Next.js app built from Silicon UI's React components (the `@teamofsilicons/silicon-ui` package). The public site and docs are static files on the CDN. The signed-in workspace is one page, which runs in the browser and is served at `/open`, `/a/…`, and at `/` to whoever signed in there; the site's server only adds the backend's address to it. The workspace has Tables, Space Windows, Notifications, and Settings, and a home that shows what is arriving from `GET /api/tables/activity`. A table shows its records, how many arrive, and *where they come from*: the countries, devices, versions, hosts and pages of what arrived lately, read from `metadata`. One mission-control socket serves the whole workspace, so a notification appears wherever the reader is. Each API path is polled once however many tabs show it, only while one of them is visible, with growing uneven pauses while it fails. Account context changes invalidate cached resource state. Only terminal session errors return the user to sign-in; network and server errors remain retryable.
 
 Processor code runs without browser cookies or credentials. Renderer iframes receive SiliconJSON and typed tools through the runtime bridge. The same `mission-control.js` source is bundled into the Rust client and used by the JavaScript development server; synchronize it with `scripts/sync-runtime.sh`.
 

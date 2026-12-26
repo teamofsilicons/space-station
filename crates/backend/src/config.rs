@@ -1,30 +1,31 @@
 //! Everything the server takes from the environment, read once at boot into `Config`, with a
-//! `.env` in the working directory underneath it. One clear error names the first variable that
-//! is missing or malformed; nothing else reads `env`.
+//! `.env` in the working directory underneath it and the address flags above it. One clear error
+//! names the first variable that is missing or malformed; nothing else reads `env`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use space_station_shared::endpoints::{ACCOUNTS_BACKEND, BACKEND, Endpoint, PAGES};
 use url::Url;
 
 #[derive(Clone)]
 pub struct Config {
     /// `0.0.0.0:PORT`; tests bind `127.0.0.1:0`.
     pub bind: SocketAddr,
-    /// `SS_ORIGIN` as `scheme://host[:port]`: the frontend's origin, which cookie-authenticated
-    /// mutations and WebSocket upgrades must come from, and where a login lands.
+    /// `SILICON_SPACESTATION_URL` as `scheme://host[:port]`: the pages, the only other address whose
+    /// scripts may use this server, and where a login lands.
     pub origin: String,
-    /// Optional parent domain shared by the frontend and its direct WebSocket API subdomain.
-    pub cookie_domain: Option<String>,
+    /// `SILICON_SPACESTATION_BACKEND_URL`, likewise: this server as browsers and Silicon Accounts
+    /// reach it. The session cookies belong to this host alone.
+    pub backend_url: String,
     pub key: [u8; 32],
     pub clickhouse_url: Url,
     pub clickhouse_query_password: String,
     pub database_url: String,
     pub redis_url: String,
-    pub accounts_url: String,
-    /// Browser-facing Silicon Accounts login endpoint; the API client still uses `accounts_url`.
-    pub accounts_auth_url: String,
+    /// The Silicon Accounts to use. It says itself where its sign-in page is.
+    pub accounts_backend_url: String,
     /// The globally unique bare Application id, `spacestation`.
     pub accounts_app_id: String,
     pub accounts_app_secret: String,
@@ -36,8 +37,11 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn from_env() -> Result<Config, String> {
-        Self::from_vars(dotenv(Path::new(".env"), |name| std::env::var(name).ok()))
+    /// `args` are the program's arguments, without its name.
+    pub fn from_env(args: impl Iterator<Item = String>) -> Result<Config, String> {
+        let flags = flags(args)?;
+        let env = dotenv(Path::new(".env"), |name| std::env::var(name).ok());
+        Self::from_vars(|name| flags.get(name).cloned().or_else(|| env(name)))
     }
 
     /// `var` answers like `std::env::var`; tests pass a map.
@@ -45,22 +49,13 @@ impl Config {
         let optional = |name: &str| var(name).filter(|v| !v.is_empty());
         let need = |name: &str| optional(name).ok_or_else(|| format!("{name} is not set"));
         let port = var("PORT").map_or(Ok(8080), |p| p.parse::<u16>().map_err(|_| "PORT must be a port number"))?;
-        let origin = Url::parse(&need("SS_ORIGIN")?)
-            .ok()
-            .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
-            .ok_or("SS_ORIGIN must be an http(s) URL")?;
+        let address = |endpoint: Endpoint| endpoint.resolve(None, &var, None);
+        // The two addresses of Space Station itself are compared with what browsers send.
+        let origin = |endpoint: Endpoint| {
+            let url = Url::parse(&address(endpoint)?).map_err(|e| e.to_string())?;
+            Ok::<_, String>(url.origin().ascii_serialization())
+        };
         let key = need("SS_KEY")?;
-        let cookie_domain = optional("SS_COOKIE_DOMAIN");
-        if let Some(domain) = &cookie_domain {
-            let host = origin.host_str().unwrap_or_default();
-            if origin.scheme() != "https"
-                || domain != host
-                || !domain.contains('.')
-                || !domain.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-            {
-                return Err("SS_COOKIE_DOMAIN must exactly match the HTTPS frontend hostname".into());
-            }
-        }
         if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("SS_KEY must be 64 hex characters".into());
         }
@@ -89,21 +84,16 @@ impl Config {
         let accounts_webhook_secret_previous = optional("SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS")
             .map(|v| webhook_secret("SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS", &v))
             .transpose()?;
-        let accounts_url =
-            optional("SILICON_ACCOUNTS_URL").unwrap_or_else(|| "https://accounts.teamofsilicons.com".into());
-        let accounts_auth_url = optional("SILICON_ACCOUNTS_AUTH_URL")
-            .unwrap_or_else(|| format!("{}/authorize", accounts_url.trim_end_matches('/')));
         Ok(Config {
             bind: SocketAddr::from(([0, 0, 0, 0], port)),
-            origin: origin.origin().ascii_serialization(),
-            cookie_domain,
+            origin: origin(PAGES)?,
+            backend_url: origin(BACKEND)?,
             key: bytes,
             clickhouse_url,
             clickhouse_query_password: need("CLICKHOUSE_QUERY_PASSWORD")?,
             database_url: need("DATABASE_URL")?,
             redis_url: need("REDIS_URL")?,
-            accounts_url: accounts_url.trim_end_matches('/').to_owned(),
-            accounts_auth_url,
+            accounts_backend_url: address(ACCOUNTS_BACKEND)?,
             accounts_app_id,
             accounts_app_secret: need("SILICON_ACCOUNTS_APP_SECRET")?,
             accounts_webhook_secret,
@@ -112,6 +102,21 @@ impl Config {
                 .is_some_and(|v| !matches!(v.as_str(), "" | "0" | "false")),
         })
     }
+}
+
+/// `--accounts-backend-url <url>` is `SILICON_ACCOUNTS_BACKEND_URL` for this run, and so for each address.
+fn flags(mut args: impl Iterator<Item = String>) -> Result<HashMap<String, String>, String> {
+    let mut flags = HashMap::new();
+    while let Some(arg) = args.next() {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
+            None => (arg, args.next()),
+        };
+        let known = [BACKEND, PAGES, ACCOUNTS_BACKEND].into_iter().find(|e| flag.strip_prefix("--") == Some(e.name));
+        let endpoint = known.ok_or_else(|| format!("unknown argument {flag}"))?;
+        flags.insert(endpoint.var(), value.ok_or_else(|| format!("{flag} needs an address"))?);
+    }
+    Ok(flags)
 }
 
 /// Silicon Apps application handle.
@@ -137,4 +142,61 @@ pub fn dotenv<E: Fn(&str) -> Option<String>>(path: &Path, env: E) -> impl Fn(&st
         .map(|(name, value)| (name.trim().to_owned(), unquote(value.trim())))
         .collect();
     move |name| env(name).or_else(|| file.get(name).cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(args: &[&str], env: &[(&str, &str)]) -> Result<Config, String> {
+        let secret = "s".repeat(32);
+        let key = "ab".repeat(32);
+        let base = [
+            ("SS_KEY", key.as_str()),
+            ("CLICKHOUSE_URL", "http://u:p@localhost:8123/db"),
+            ("CLICKHOUSE_QUERY_PASSWORD", "q"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("REDIS_URL", "redis://localhost"),
+            ("SILICON_ACCOUNTS_APP_ID", "spacestation"),
+            ("SILICON_ACCOUNTS_APP_SECRET", "secret"),
+            ("SILICON_ACCOUNTS_WEBHOOK_SECRET", secret.as_str()),
+        ];
+        let flags = flags(args.iter().map(|a| a.to_string()))?;
+        let find = |name: &str| env.iter().chain(&base).find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        Config::from_vars(|name| flags.get(name).cloned().or_else(|| find(name)))
+    }
+
+    #[test]
+    fn addresses_come_from_a_flag_then_the_environment_then_the_defaults() {
+        let hosted = config(&[], &[]).ok().unwrap();
+        assert_eq!(hosted.origin, "https://spacestation.teamofsilicons.com");
+        assert_eq!(hosted.backend_url, "https://backend.spacestation.teamofsilicons.com");
+        assert_eq!(hosted.accounts_backend_url, "https://backend.accounts.teamofsilicons.com");
+
+        let env = [
+            ("SILICON_SPACESTATION_URL", "https://station.example/"),
+            ("SILICON_ACCOUNTS_BACKEND_URL", "https://accounts.example"),
+        ];
+        let own = config(&["--accounts-backend-url", "http://localhost:9000/"], &env).ok().unwrap();
+        assert_eq!(own.origin, "https://station.example");
+        assert_eq!(own.accounts_backend_url, "http://localhost:9000");
+        let own = config(&["--spacestation-backend-url=https://api.example:8443/x"], &env).ok().unwrap();
+        assert_eq!(own.backend_url, "https://api.example:8443");
+        assert_eq!(own.accounts_backend_url, "https://accounts.example");
+    }
+
+    #[test]
+    fn a_wrong_or_forgotten_address_stops_the_start() {
+        let why = |args: &[&str], env: &[(&str, &str)]| config(args, env).err().unwrap();
+        for (old, new) in [
+            ("SS_ORIGIN", "SILICON_SPACESTATION_URL"),
+            ("SPACE_STATION_URL", "SILICON_SPACESTATION_BACKEND_URL"),
+            ("SILICON_ACCOUNTS_URL", "SILICON_ACCOUNTS_BACKEND_URL"),
+        ] {
+            assert!(why(&[], &[(old, "https://own.example")]).contains(new));
+        }
+        assert!(why(&[], &[("SILICON_ACCOUNTS_BACKEND_URL", "http://accounts.example")]).contains("not an address"));
+        assert!(why(&["--accounts-backend-url"], &[]).contains("needs an address"));
+        assert!(why(&["--port", "1"], &[]).contains("unknown argument"));
+    }
 }

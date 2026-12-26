@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Space Station</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:28rem;margin:20vh auto;padding:0 1rem;color-scheme:light dark}</style>
+<h1>Sign-in did not complete</h1>
+<p>Return to Space Station. You can close this window.</p>
+<script>
+// The backend sends the sign-in window here (lib/login.ts opened it). It says how that went and closes.
+const query = new URLSearchParams(location.search), status = query.get("status") === "success" ? "success" : "error";
+if (status === "success") document.querySelector("h1").textContent = "Signed in";
+if (opener) {
+  opener.postMessage({ type: "spacestation:login", attempt_id: query.get("attempt_id"), status }, location.origin);
+  close();
+}
+</script>
+</html>

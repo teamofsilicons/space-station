@@ -37,17 +37,7 @@ pub(crate) fn agent() -> Agent {
 
 /// `url` without its trailing slash, or the one reason it cannot name a Space Station.
 pub(crate) fn origin(url: &str) -> Result<String, Error> {
-    let url = url.trim_end_matches('/');
-    let authority = url.split_once("://").and_then(|(_, rest)| rest.split('/').next()).unwrap_or_default();
-    match (
-        url.starts_with("http://") || url.starts_with("https://"),
-        authority.is_empty(),
-        authority.contains('@'),
-        url.bytes().any(|b| b.is_ascii_control()),
-    ) {
-        (true, false, false, false) => Ok(url.to_string()),
-        _ => Err(Error::Local(format!("{url:?} is not an origin like https://example.com or http://localhost:8080"))),
-    }
+    crate::shared::endpoints::checked(url).map_err(Error::Local)
 }
 
 /// One request to `{origin}/api{path}` — with `bearer` when there is one — and one answer. A 2xx

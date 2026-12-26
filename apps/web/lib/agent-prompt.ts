@@ -72,8 +72,8 @@ mission_control and stale in scope when Vue is on the page. The renderer cannot 
 </script>
 
 ## Develop, then publish
-- npm i -g @teamofsilicons/space-station. Put SPACE_STATION_URL and SPACE_STATION_ACCESS_TOKEN
-  in a .env next to processor.js and renderer.html (the token is on the window
+- npm i -g @teamofsilicons/space-station. Put SILICON_SPACESTATION_BACKEND_URL and
+  SPACE_STATION_ACCESS_TOKEN in a .env next to processor.js and renderer.html (the token is on the window
   page; it belongs to the account, not the window). Run space-station-dev and open
   http://127.0.0.1:4747: the same runtime as production, reloading on change.
 - Never put the access token (spacewindow-<32 hex>), a table key or an API key in the code, not

@@ -70,18 +70,19 @@ python3 scripts/check.py                     # a private server with real stores
 
 | Name | Meaning |
 |---|---|
-| `SS_ORIGIN` | Address of the website. Browser requests that change something must come from it |
-| `SS_COOKIE_DOMAIN` | Lets the website's host and the backend's host share the session cookie. Only for https |
+| `SILICON_SPACESTATION_URL` | Address of the website, the only one whose scripts may call with the session cookie |
+| `SILICON_SPACESTATION_BACKEND_URL` | Address of this server, as browsers and Accounts reach it |
+| `SILICON_ACCOUNTS_BACKEND_URL` | The Silicon Accounts to use. Its sign-in page is read from there |
 | `SS_KEY` | 64 hex characters that encrypt stored tokens and webhook secrets. Losing it loses them |
 | `DATABASE_URL`, `REDIS_URL`, `CLICKHOUSE_URL` | The three stores |
 | `CLICKHOUSE_QUERY_PASSWORD` | Password the server gives the read-only user `ss_query` |
 | `SILICON_ACCOUNTS_APP_ID`, `_APP_SECRET`, `_WEBHOOK_SECRET` | This app at Silicon Accounts |
 | `SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS` | The old webhook secret, while it is being replaced |
-| `SILICON_ACCOUNTS_URL`, `SILICON_ACCOUNTS_AUTH_URL` | Accounts and its sign-in page. The defaults are in `src/config.rs` |
 | `PORT` | 8080 unless set |
 | `SS_ALLOW_PRIVATE_WEBHOOKS` | Development only: allows webhooks on private networks |
 
-`RUST_LOG` sets how much is logged.
+The three addresses are also flags: `--spacestation-url`, `--spacestation-backend-url`, `--accounts-backend-url`. Their
+defaults are in `crates/shared/src/endpoints.rs`. `RUST_LOG` sets how much is logged.
 
 ## Where data is kept
 
@@ -98,6 +99,8 @@ python3 scripts/check.py                     # a private server with real stores
   and answers queries, which is how a deploy hands over.
 - `/health` fails when ClickHouse is away, but records are still accepted and wait in Redis.
 - The ClickHouse database must exist and be named `space_station`. The server makes everything inside it.
+- Another Accounts address asks everybody to sign in again. Their tables and records stay.
+- The server does not start when only an old setting name is set, such as `SS_ORIGIN`. It says the new name.
 - Never edit an old migration. The server checks them against what was applied and will not start.
 - A signed-out session can work for up to 60 seconds if the notice from Accounts never arrived; an access token or API
   key deleted through another process for up to 10 seconds.

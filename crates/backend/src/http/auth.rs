@@ -77,19 +77,20 @@ pub async fn authenticate(
     if guarded && !origin_ok(headers, &state.cfg.origin) {
         return Err(bad_origin());
     }
-    let cookie = session::cookie_value(headers).ok_or_else(unauthenticated)?;
+    let cookie = session::cookie_value(state, headers).ok_or_else(unauthenticated)?;
     session::guard_context(headers, &cookie)?;
     Ok(Principal::Actor(session::load(state, &cookie).await?.identity))
 }
 pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(str::trim)
 }
+/// Only the pages may change anything with a cookie. This server has none of its own, so there is
+/// no same-origin caller either.
 pub fn origin_ok(headers: &HeaderMap, origin: &str) -> bool {
-    let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    get("origin") == Some(origin) || get("sec-fetch-site") == Some("same-origin")
+    headers.get(header::ORIGIN).is_some_and(|v| v == origin)
 }
 pub fn bad_origin() -> ApiError {
-    ApiError::new(StatusCode::FORBIDDEN, "bad_origin", "Origin does not match SS_ORIGIN")
+    ApiError::new(StatusCode::FORBIDDEN, "bad_origin", "Origin is not this Space Station's own pages")
 }
 fn unauthenticated() -> ApiError {
     ApiError::unauthorized("unauthenticated", "log in")
@@ -114,8 +115,10 @@ async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Respons
             return Err(unsupported_bearer());
         }
     }
-    let secret =
-        bearer(&headers).map(str::to_owned).or_else(|| session::cookie_value(&headers)).ok_or_else(unauthenticated)?;
+    let secret = bearer(&headers)
+        .map(str::to_owned)
+        .or_else(|| session::cookie_value(&state, &headers))
+        .ok_or_else(unauthenticated)?;
     let s = session::load(&state, &secret).await?;
     let cookies =
         if bearer(&headers).is_none() { session::renew_cookies(&state, &headers, &secret, &s) } else { vec![] };

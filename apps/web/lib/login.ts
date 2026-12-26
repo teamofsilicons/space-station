@@ -1,3 +1,5 @@
+import { backendUrl } from "./endpoints";
+
 export type IdentityKind = "carbon" | "silicon";
 
 export function loginUrl(kind: IdentityKind, next = "/", attempt?: string) {
@@ -6,13 +8,13 @@ export function loginUrl(kind: IdentityKind, next = "/", attempt?: string) {
     query.set("attempt_id", attempt);
     query.set("display", "popup");
   }
-  return `/api/auth/login?${query}`;
+  return `${backendUrl()}/api/auth/login?${query}`;
 }
 
 let cancelPending: (() => void) | undefined;
 export function cancelLogin() { cancelPending?.(); }
 
-/** Only the server callback can complete this attempt; a closed popup never signs us in. */
+/** Only the server callback, through this site's /signed-in.html, can complete this attempt; a closed popup never signs us in. */
 export function beginLogin(kind: IdentityKind, next = "/"): Promise<void> {
   const origin = window.location.origin;
   const destination = new URL(next, origin);

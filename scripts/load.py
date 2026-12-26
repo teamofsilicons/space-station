@@ -85,7 +85,8 @@ def services(d):
 def backend(d, binary):
     if up_(API):
         return
-    env = {**os.environ, "PORT": str(API), "SS_ORIGIN": "http://localhost:3000", "SS_KEY": "ab" * 32,
+    env = {**os.environ, "PORT": str(API), "SILICON_SPACESTATION_URL": "http://localhost:3000",
+           "SILICON_SPACESTATION_BACKEND_URL": f"http://localhost:{API}", "SS_KEY": "ab" * 32,
            "CLICKHOUSE_URL": f"http://dev:dev@127.0.0.1:{CH}/space_station", "CLICKHOUSE_QUERY_PASSWORD": "load",
            "DATABASE_URL": DB, "REDIS_URL": f"redis://127.0.0.1:{REDIS}/0", "SILICON_ACCOUNTS_APP_ID": "spacestation",
            "SILICON_ACCOUNTS_APP_SECRET": "load-only", "SILICON_ACCOUNTS_WEBHOOK_SECRET": "load-only-" * 4,

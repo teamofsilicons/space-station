@@ -20,7 +20,7 @@ space-station-dev publish --window <id> --name v1
 `.env` (never served, never read by your code):
 
 ```
-SPACE_STATION_URL=https://space.example.com
+SILICON_SPACESTATION_BACKEND_URL=https://space.example.com
 SPACE_STATION_ACCESS_TOKEN=spacewindow-…     # the access token shown on every window page; yours, rotatable there
 SPACE_STATION_WINDOW=w_01                    # optional: the window whose cached state seeds a dev run
 ```
@@ -206,7 +206,7 @@ The same file, loaded from a CDN or served by the app, defines `window.SpaceStat
 ```js
 const mc = SpaceStation.host({
   runtimeUrl,                 // absolute URL of mission-control.js, for the processor iframe's <script> and its CSP
-  api: { base: "/api", headers: {} },   // fetch base (cookie in the app; the dev proxy adds the bearer)
+  api: { base, headers: {}, credentials },   // fetch base, and "include" to send a cookie there (the app does; the dev proxy adds the bearer)
   ws,                         // absolute ws(s) URL of /api/ws/mission-control
   window: { id, name, version: { name, processor, renderer } | null },
   code: { processor, renderer },        // optional dev code; version must be null when given
@@ -263,7 +263,7 @@ npm ci
 npm test             # what window code can and cannot reach, in Node
 ```
 
-The server address has no default here: it comes from `SPACE_STATION_URL`, `--url`, or the page that embeds the host.
+The server address has no default here: it comes from `SILICON_SPACESTATION_BACKEND_URL`, `--url`, or the page that embeds the host.
 Nothing is stored on disk.
 
 Things that surprise people:

@@ -20,7 +20,7 @@ use axum::{
     Router,
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{AppendHeaders, Html, IntoResponse, Redirect, Response},
+    response::{AppendHeaders, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -58,26 +58,31 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/contexts", get(contexts))
         .route("/auth/context", post(select_context))
 }
-pub fn cookie_value(headers: &HeaderMap) -> Option<String> {
-    read_cookie(headers, COOKIE)
+pub fn cookie_value(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    read_cookie(state, headers, COOKIE)
 }
-fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+/// `__Host-` has browsers refuse the cookie for any host but this one. It needs `Secure`, and so https.
+fn cookie_name(state: &AppState, name: &str) -> String {
+    format!("{}{name}", if state.cfg.backend_url.starts_with("https://") { "__Host-" } else { "" })
+}
+fn read_cookie(state: &AppState, headers: &HeaderMap, name: &str) -> Option<String> {
+    let name = cookie_name(state, name);
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|v| v.trim().split_once('='))
-        .find(|(k, _)| *k == name)
+        .find(|(k, _)| **k == name)
         .map(|(_, v)| v.into())
 }
-fn cookie(state: &AppState, name: &str, value: &str, path: &str, max_age: i64) -> (header::HeaderName, HeaderValue) {
-    let secure = if state.cfg.origin.starts_with("https://") { "; Secure" } else { "" };
-    let domain = state.cfg.cookie_domain.as_ref().map(|d| format!("; Domain={d}")).unwrap_or_default();
+fn cookie(state: &AppState, name: &str, value: &str, max_age: i64) -> (header::HeaderName, HeaderValue) {
+    let name = cookie_name(state, name);
+    let secure = if name.starts_with("__Host-") { "; Secure" } else { "" };
     (
         header::SET_COOKIE,
         HeaderValue::from_str(&format!(
-            "{name}={value}; Max-Age={}; Path={path}; HttpOnly; SameSite=Lax{secure}{domain}",
+            "{name}={value}; Max-Age={}; Path=/; HttpOnly; SameSite=Lax{secure}",
             max_age.max(0)
         ))
         .expect("ASCII cookie"),
@@ -89,9 +94,9 @@ pub fn renew_cookies(
     secret: &str,
     session: &Session,
 ) -> Vec<(header::HeaderName, HeaderValue)> {
-    let mut cookies = vec![cookie(state, COOKIE, secret, "/", max_age(session.expires_at))];
-    if let Some(group) = read_cookie(headers, GROUP_COOKIE) {
-        cookies.push(cookie(state, GROUP_COOKIE, &group, "/", 900 * 86_400));
+    let mut cookies = vec![cookie(state, COOKIE, secret, max_age(session.expires_at))];
+    if let Some(group) = read_cookie(state, headers, GROUP_COOKIE) {
+        cookies.push(cookie(state, GROUP_COOKIE, &group, 900 * 86_400));
     }
     cookies
 }
@@ -105,13 +110,13 @@ fn unauthenticated() -> ApiError {
 fn expired() -> ApiError {
     ApiError::unauthorized("session_expired", "this session expired or was revoked; log in again")
 }
-fn group(headers: &HeaderMap) -> String {
-    read_cookie(headers, GROUP_COOKIE)
+fn group(state: &AppState, headers: &HeaderMap) -> String {
+    read_cookie(state, headers, GROUP_COOKIE)
         .filter(|v| v.len() == 43 && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
         .unwrap_or_else(|| URL_SAFE_NO_PAD.encode(crypto::random::<32>()))
 }
 fn callback_url(state: &AppState) -> String {
-    format!("{}/api/auth/callback", state.cfg.origin)
+    format!("{}/api/auth/callback", state.cfg.backend_url)
 }
 #[derive(Serialize, Deserialize)]
 struct Landing {
@@ -174,11 +179,14 @@ async fn login(
         expires_at: Utc::now().timestamp() + 600,
         next,
         attempt_id,
-        group: group(&headers),
+        group: group(&state, &headers),
         cli,
         state: client_state,
     };
-    let mut url = url::Url::parse(&state.cfg.accounts_auth_url).map_err(|e| ApiError::internal("accounts_url", e))?;
+    let mut url = match state.accounts.sign_in_page().await {
+        Err(_) if landing.attempt_id.is_some() => return Ok(popup(&state, &landing, false)),
+        page => page?,
+    };
     url.query_pairs_mut()
         .append_pair("app_id", &state.cfg.accounts_app_id)
         .append_pair("redirect_uri", &callback_url(&state))
@@ -189,14 +197,14 @@ async fn login(
         .append_pair("code_challenge", &URL_SAFE_NO_PAD.encode(Sha256::digest(landing.verifier.as_bytes())))
         .append_pair("prompt", "select_account");
     let sealed = crypto::seal(&state.cfg.key, &serde_json::to_string(&landing).expect("landing JSON"));
-    Ok(([cookie(&state, LOGIN_COOKIE, &sealed, "/api/auth", 600)], Redirect::to(url.as_str())).into_response())
+    Ok(([cookie(&state, LOGIN_COOKIE, &sealed, 600)], Redirect::to(url.as_str())).into_response())
 }
 async fn callback(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let landing: Landing = read_cookie(&headers, LOGIN_COOKIE)
+    let landing: Landing = read_cookie(&state, &headers, LOGIN_COOKIE)
         .and_then(|v| crypto::open(&state.cfg.key, &v))
         .and_then(|s| serde_json::from_str(&s).ok())
         .ok_or_else(expired)?;
@@ -227,7 +235,7 @@ async fn complete_callback(
         open(state, code, Some(landing), cli, if cli { None } else { Some(&landing.group) }, Some(Kind::Carbon))
             .await?;
     let s = load(state, &secret).await?;
-    let done = cookie(state, LOGIN_COOKIE, "", "/api/auth", 0);
+    let done = cookie(state, LOGIN_COOKIE, "", 0);
     if let Some(port) = landing.cli {
         let handoff = URL_SAFE_NO_PAD.encode(crypto::random::<32>());
         sqlx::query("INSERT INTO account_handoffs (code_hash,state_hash,secret_enc,expires_at) VALUES ($1,$2,$3,now()+interval '2 minutes')")
@@ -245,30 +253,19 @@ async fn complete_callback(
     };
     Ok((
         AppendHeaders([
-            cookie(state, COOKIE, &secret, "/", max_age(s.expires_at)),
-            cookie(state, GROUP_COOKIE, &landing.group, "/", 900 * 86_400),
+            cookie(state, COOKIE, &secret, max_age(s.expires_at)),
+            cookie(state, GROUP_COOKIE, &landing.group, 900 * 86_400),
             done,
         ]),
         response,
     )
         .into_response())
 }
+/// To the page that tells whoever opened the sign-in window how it went, and closes the window.
 fn popup(state: &AppState, landing: &Landing, success: bool) -> Response {
-    let nonce = URL_SAFE_NO_PAD.encode(crypto::random::<16>());
-    let message = json!({"type":"spacestation:login","attempt_id":landing.attempt_id,"status":if success {"success"}else{"error"}});
-    let origin = json!(state.cfg.origin).to_string().replace('<', "\\u003c");
-    let heading = if success { "Signed in" } else { "Sign-in did not complete" };
-    let body = format!(
-        "<!doctype html><meta charset=utf-8><title>Space Station</title><h1>{heading}</h1><p>Return to Space Station. You can close this window.</p><script nonce=\"{nonce}\">if(window.opener){{window.opener.postMessage({message},{origin});window.close();}}</script>"
-    );
-    (
-        [(
-            header::CONTENT_SECURITY_POLICY,
-            format!("default-src 'none'; script-src 'nonce-{nonce}'; frame-ancestors 'none'"),
-        )],
-        Html(body),
-    )
-        .into_response()
+    let attempt = landing.attempt_id.unwrap_or_default();
+    let status = if success { "success" } else { "error" };
+    Redirect::to(&format!("{}/signed-in.html?attempt_id={attempt}&status={status}", state.cfg.origin)).into_response()
 }
 #[derive(Deserialize)]
 struct Exchange {
@@ -287,7 +284,7 @@ async fn exchange(
     if body.browser && !origin_ok(&headers, &state.cfg.origin) {
         return Err(bad_origin());
     }
-    let browser_group = body.browser.then(|| group(&headers));
+    let browser_group = body.browser.then(|| group(&state, &headers));
     let secret = match (body.slt, body.code) {
         (Some(slt), None) if !slt.is_empty() => {
             open(&state, &slt, None, !body.browser, browser_group.as_deref(), body.identity_kind).await?
@@ -306,8 +303,8 @@ async fn exchange(
     if let Some(group) = browser_group {
         return Ok((
             AppendHeaders([
-                cookie(&state, COOKIE, &secret, "/", max_age(s.expires_at)),
-                cookie(&state, GROUP_COOKIE, &group, "/", 900 * 86_400),
+                cookie(&state, COOKIE, &secret, max_age(s.expires_at)),
+                cookie(&state, GROUP_COOKIE, &group, 900 * 86_400),
             ]),
             Json(response),
         )
@@ -539,18 +536,20 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     if cli.is_none() && !origin_ok(&headers, &state.cfg.origin) {
         return Err(bad_origin());
     }
-    let secret = cli.map(str::to_owned).or_else(|| cookie_value(&headers));
+    let secret = cli.map(str::to_owned).or_else(|| cookie_value(&state, &headers));
     if let Some(secret) = secret {
         if cli.is_none() {
             guard_context(&headers, &secret)?;
         }
         let id = sha256_hex(&secret);
-        let token: Option<String> =
-            sqlx::query_scalar("DELETE FROM account_sessions WHERE id_hash=$1 RETURNING refresh_token_enc")
+        let gone: Option<(String, String)> =
+            sqlx::query_as("DELETE FROM account_sessions WHERE id_hash=$1 RETURNING refresh_token_enc,world")
                 .bind(&id)
                 .fetch_optional(&state.store.pg)
                 .await?;
         state.accounts.sessions.forget(&id);
+        // A token another Accounts issued, before the address changed, is not this one's to see.
+        let token = gone.filter(|(_, world)| *world == state.accounts.world).map(|(token, _)| token);
         if let Some(token) = token.and_then(|t| crypto::open(&state.cfg.key, &t)) {
             let state = state.clone();
             tokio::spawn(async move {
@@ -563,14 +562,14 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     if cli.is_some() {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    let next:Option<(String,DateTime<Utc>)>=sqlx::query_as("SELECT secret_enc,expires_at FROM account_sessions WHERE browser_group=$1 AND world=$2 AND expires_at>now() ORDER BY created_at DESC LIMIT 1").bind(sha256_hex(&group(&headers))).bind(&state.accounts.world).fetch_optional(&state.store.pg).await?;
+    let next:Option<(String,DateTime<Utc>)>=sqlx::query_as("SELECT secret_enc,expires_at FROM account_sessions WHERE browser_group=$1 AND world=$2 AND expires_at>now() ORDER BY created_at DESC LIMIT 1").bind(sha256_hex(&group(&state, &headers))).bind(&state.accounts.world).fetch_optional(&state.store.pg).await?;
     let (secret, age) =
         next.and_then(|(s, e)| crypto::open(&state.cfg.key, &s).map(|s| (s, max_age(e)))).unwrap_or_default();
-    Ok(([cookie(&state, COOKIE, &secret, "/", age)], StatusCode::NO_CONTENT).into_response())
+    Ok(([cookie(&state, COOKIE, &secret, age)], StatusCode::NO_CONTENT).into_response())
 }
 async fn contexts(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
-    let selected = cookie_value(&headers).map(|s| sha256_hex(&s));
-    let rows:Vec<(String,Uuid,String,DateTime<Utc>)>=sqlx::query_as("SELECT s.id_hash,o.uuid,o.actor,s.expires_at FROM account_sessions s JOIN account_owners o ON o.uuid=s.account_uuid AND o.active WHERE s.browser_group=$1 AND s.world=$2 AND s.expires_at>now() ORDER BY s.created_at DESC").bind(sha256_hex(&group(&headers))).bind(&state.accounts.world).fetch_all(&state.store.pg).await?;
+    let selected = cookie_value(&state, &headers).map(|s| sha256_hex(&s));
+    let rows:Vec<(String,Uuid,String,DateTime<Utc>)>=sqlx::query_as("SELECT s.id_hash,o.uuid,o.actor,s.expires_at FROM account_sessions s JOIN account_owners o ON o.uuid=s.account_uuid AND o.active WHERE s.browser_group=$1 AND s.world=$2 AND s.expires_at>now() ORDER BY s.created_at DESC").bind(sha256_hex(&group(&state, &headers))).bind(&state.accounts.world).fetch_all(&state.store.pg).await?;
     Ok(Json(json!(rows.into_iter().map(|(context_id,uuid,actor,expires_at)|json!({"selected":selected.as_ref()==Some(&context_id),"context_id":context_id,"uuid":uuid,"actor":actor,"expires_at":expires_at})).collect::<Vec<_>>())))
 }
 #[derive(Deserialize)]
@@ -587,8 +586,8 @@ async fn select_context(
     }
     // Selection names its target explicitly; the saved-account cookie proves ownership even
     // after the previously selected session expired or was revoked.
-    let secret:Option<String>=sqlx::query_scalar("SELECT secret_enc FROM account_sessions WHERE id_hash=$1 AND browser_group=$2 AND world=$3 AND expires_at>now()").bind(&body.context_id).bind(sha256_hex(&group(&headers))).bind(&state.accounts.world).fetch_optional(&state.store.pg).await?;
+    let secret:Option<String>=sqlx::query_scalar("SELECT secret_enc FROM account_sessions WHERE id_hash=$1 AND browser_group=$2 AND world=$3 AND expires_at>now()").bind(&body.context_id).bind(sha256_hex(&group(&state, &headers))).bind(&state.accounts.world).fetch_optional(&state.store.pg).await?;
     let secret = secret.and_then(|s| crypto::open(&state.cfg.key, &s)).ok_or_else(expired)?;
     let s = load(&state, &secret).await?;
-    Ok(([cookie(&state, COOKIE, &secret, "/", max_age(s.expires_at))], StatusCode::NO_CONTENT).into_response())
+    Ok(([cookie(&state, COOKIE, &secret, max_age(s.expires_at))], StatusCode::NO_CONTENT).into_response())
 }

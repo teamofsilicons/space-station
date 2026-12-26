@@ -44,6 +44,7 @@ pub mod daemon;
 pub mod local;
 mod monitor;
 mod record;
+pub mod settings;
 mod spool;
 mod types;
 mod windows;
@@ -69,8 +70,8 @@ use shared::limits::{QUEUE_CAPACITY, RECORD_MAX};
 use shared::wire::Code;
 use uuid::Uuid;
 
-/// Where the daemon connects unless `$SPACE_STATION_URL` or `Builder::url` says otherwise.
-pub const DEFAULT_URL: &str = "https://backend.spacestation.teamofsilicons.com";
+/// Where the daemon connects unless [`default_url`] or `Builder::url` says otherwise.
+pub const DEFAULT_URL: &str = shared::endpoints::BACKEND.default;
 
 /// `$SILICON_HOME/.space-station`, else `$SPACE_STATION_HOME`, else `~/.space-station`.
 pub fn default_home() -> PathBuf {
@@ -82,9 +83,11 @@ pub fn default_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".space-station"))
 }
 
-/// `$SPACE_STATION_URL`, else `DEFAULT_URL`.
+/// `$SILICON_SPACESTATION_BACKEND_URL`, else the address saved with `spacestation config set`, else
+/// `DEFAULT_URL`. When one of them cannot be used this is the reason why instead, which nothing
+/// connects to: records then wait on disk, rather than go to a server nobody chose.
 pub fn default_url() -> String {
-    std::env::var("SPACE_STATION_URL").unwrap_or_else(|_| DEFAULT_URL.to_string())
+    settings::address(&shared::endpoints::BACKEND, None).unwrap_or_else(|why| why.to_string())
 }
 
 /// Everything that can go wrong, whichever half you use. `Rejected` is the server's verdict on

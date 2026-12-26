@@ -26,8 +26,9 @@ ss.flush();                                                   // optional: wait 
 
 Anything that implements `serde::Serialize` can be recorded; send a JSON object. Errors are events,
 not panics: `SpaceClient::builder(key).on_error(|e| …).build()` receives every one of them (the
-default prints to stderr). `.url(..)` and `.home(..)` override `$SPACE_STATION_URL`
-(`https://backend.spacestation.teamofsilicons.com`) and the default home
+default prints to stderr). `.url(..)` and `.home(..)` override `$SILICON_SPACESTATION_BACKEND_URL`
+(else the address saved with `spacestation config set`, else
+`https://backend.spacestation.teamofsilicons.com`) and the default home
 (`$SILICON_HOME/.space-station`, else `$SPACE_STATION_HOME`, else `~/.space-station`).
 
 Every record also says where it happened: the system, the machine, the process, the deployment and
@@ -227,6 +228,7 @@ Sizes are UTF-8 byte lengths of the JSON text as sent.
 | `context.rs` | What a record says about the system, machine, process and load |
 | `spool.rs` | The files on disk: what waits, what was acknowledged, what was refused |
 | `daemon.rs` | Sends what waits over one WebSocket; the socket other programs ring |
+| `settings.rs` | Which server to use: flag, variable, saved setting, default |
 | `api.rs`, `auth.rs`, `types.rs` | `Space`, signing in, and the answers |
 | `windows.rs` | Runs a window in Node, with the runtime built into this crate |
 | `monitor.rs`, `local.rs` | Reading a machine; private files and locks on each system |
@@ -235,8 +237,8 @@ Sizes are UTF-8 byte lengths of the JSON text as sent.
 cargo test -p space-station
 ```
 
-The default server address is `DEFAULT_URL` in `src/lib.rs`, and `default_url()` and `default_home()` are the only
-places that read `SPACE_STATION_URL`, `SILICON_HOME` and `SPACE_STATION_HOME`. In the home: `spool/` (waiting records),
+Every address is in `crates/shared/src/endpoints.rs`. `default_url()` and `default_home()` are the only places that read
+`SILICON_SPACESTATION_BACKEND_URL`, `SILICON_HOME` and `SPACE_STATION_HOME`. In the home: `config.json` (saved settings), `spool/` (waiting records),
 `rejected.jsonl` (refused ones), `host-id`, and `spool.sock`.
 
 Things that surprise people:

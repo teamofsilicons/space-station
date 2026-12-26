@@ -1,4 +1,4 @@
-//! The `space-station-backend` binary: config from the environment, logs on stderr, the whole
+//! The `space-station-backend` binary: config from the environment and the address flags, logs on stderr, the whole
 //! server through `App::start`, and a clean stop on Ctrl-C or SIGTERM.
 
 use std::process::ExitCode;
@@ -12,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    let cfg = match Config::from_env() {
+    let cfg = match Config::from_env(std::env::args().skip(1)) {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("config: {e}");

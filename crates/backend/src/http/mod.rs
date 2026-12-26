@@ -10,8 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, State};
-use axum::http::Request;
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -22,6 +21,7 @@ use tokio::sync::watch;
 use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::SizeAbove;
+use tower_http::cors::CorsLayer;
 
 use crate::accounts;
 use crate::cache::Cache;
@@ -58,7 +58,19 @@ impl Deref for AppState {
     }
 }
 
+/// The pages live at another address, and theirs is the only one whose scripts may call with the
+/// session cookie and read the answer.
+fn pages_only(origin: &str) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(HeaderValue::from_str(origin).expect("an origin is ASCII"))
+        .allow_credentials(true)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([header::CONTENT_TYPE, HeaderName::from_static("x-spacestation-context")])
+        .max_age(std::time::Duration::from_secs(7200))
+}
+
 pub fn router(state: AppState) -> Router {
+    let cors = pages_only(&state.cfg.origin);
     let api = Router::new()
         .route("/health", get(health))
         .merge(auth::routes())
@@ -78,13 +90,14 @@ pub fn router(state: AppState) -> Router {
         .fallback(async || ApiError::not_found("route"))
         .layer(CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(SizeAbove::new(1024)))
         .layer(middleware::from_fn(no_store))
+        .layer(cors)
         .with_state(state)
 }
 
 /// Keep account data and credentials out of browser and proxy caches.
 async fn no_store(req: Request<axum::body::Body>, next: Next) -> Response {
     let mut response = next.run(req).await;
-    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 

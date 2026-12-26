@@ -298,12 +298,12 @@ type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 
 /// Connect, ship until the socket fails, reconnect. Forever.
 fn ship(shared: &Shared, config: &Config, on_error: &Hook, log: &Log) {
-    let url = ws_url(&config.url);
     let (mut backoff, mut max) = (BACKOFF_MIN, BATCH_MAX);
     loop {
-        let error = match connect_ws(&url) {
+        // An address nothing may be sent to is like a server that is away: the records wait.
+        let error = match crate::api::origin(&config.url).and_then(|url| connect_ws(&ws_url(&url))) {
             Ok(mut ws) => {
-                log(format_args!("connected to {url}"));
+                log(format_args!("connected to {}", config.url));
                 session(&mut ws, shared, on_error, log, &mut backoff, &mut max)
             }
             Err(e) => e,
@@ -318,11 +318,9 @@ fn ship(shared: &Shared, config: &Config, on_error: &Hook, log: &Log) {
     }
 }
 
-/// `https://host` → `wss://host/api/ws/ingest`; a `ws(s)://` base only gets the path.
+/// `https://host` → `wss://host/api/ws/ingest`.
 fn ws_url(base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    let base = base.strip_prefix("http").map_or_else(|| base.to_string(), |rest| format!("ws{rest}"));
-    format!("{base}/api/ws/ingest")
+    format!("{}/api/ws/ingest", base.replacen("http", "ws", 1))
 }
 
 /// TCP with a 10 s connect timeout, then TLS and the WebSocket handshake. Every address the host

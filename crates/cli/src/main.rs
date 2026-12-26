@@ -18,7 +18,8 @@ use std::{env, fs, process, thread};
 
 use clap::{Parser, Subcommand};
 use serde_json::Value;
-use space_station::{Auth, Def, Error, Key, Monitor, Space, SpaceClient, WindowOutput, daemon};
+use space_station::shared::endpoints::{self, DOCS, Endpoint};
+use space_station::{Auth, Def, Error, Key, Monitor, Space, SpaceClient, WindowOutput, daemon, settings};
 
 use out::Col;
 use store::Stored;
@@ -38,12 +39,13 @@ const NOTIFICATIONS: &[Col] = &[
     ("RECIPIENTS", "recipients"),
     ("CREATED_BY", "created_by"),
 ];
+const CONFIG: &[Col] = &[("NAME", "name"), ("SAVED", "saved"), ("USED", "used")];
 const WEBHOOKS: &[Col] = &[("ID", "id"), ("URL", "url"), ("CREATED_BY", "created_by"), ("CREATED_AT", "created_at")];
 const KEYS: &[Col] =
     &[("ID", "id"), ("SCOPES", "scopes"), ("CREATED_BY", "created_by"), ("LAST_USED_AT", "last_used_at")];
+const SETTINGS: [Endpoint; 2] = [endpoints::BACKEND, endpoints::ACCOUNTS_PAGES];
 const APP_ID: &str = "spacestation";
 const REPOSITORY: &str = "https://github.com/teamofsilicons/space-station";
-const DOCS: &str = "https://spacestation.teamofsilicons.com/docs/cli";
 const CRATE: &str = "https://crates.io/crates/space-station";
 
 const START: &str = "\
@@ -53,14 +55,13 @@ Start here:
   spacestation record --table-key \"$(cat orders.key)\" '{\"amount\": 12.5}'
   spacestation query \"SELECT count() FROM orders\"
 
-Exit codes: 0 done, 1 refused or failed, 2 wrong usage, 3 sign in first, 4 not reachable, try again.
-Docs: https://spacestation.teamofsilicons.com/docs/cli";
+Exit codes: 0 done, 1 refused or failed, 2 wrong usage, 3 sign in first, 4 not reachable, try again.";
 
 /// The globals that also come from the environment are read by hand, not through clap's `env`:
 /// clap counts a value it took from a variable as given and then draws it into every usage line
 /// as if it were required (`windows run --profile <PROFILE> <ID>`), where `[OPTIONS]` is the truth.
 #[derive(Parser)]
-#[command(name = "spacestation", version, about = "Space Station from the terminal", after_help = START)]
+#[command(name = "spacestation", version, about = "Space Station from the terminal", after_help = format!("{START}\nDocs: {DOCS}"))]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -76,6 +77,9 @@ struct Cli {
     /// Act as this spacewindow- access token (else $SPACE_STATION_ACCESS_TOKEN) rather than the stored credential
     #[arg(long, global = true)]
     access_token: Option<String>,
+    /// Use the Space Station at this address (else $SILICON_SPACESTATION_BACKEND_URL, else the saved setting)
+    #[arg(long, global = true, value_name = "URL")]
+    spacestation_backend_url: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -150,6 +154,9 @@ enum Cmd {
     },
     /// What went wrong server-side for this account
     Errors,
+    /// The addresses saved on this machine, for the CLI, the daemon and every program that records: ls, set, unset
+    #[command(subcommand)]
+    Config(Config),
     /// Identify this Silicon App and its Accounts sign-in, source, docs and Rust package
     Accounts,
     /// Open a pre-filled GitHub issue with a reproducible bug report; --pr-ref may link a fix
@@ -305,6 +312,23 @@ enum Token {
 }
 
 #[derive(Subcommand)]
+enum Config {
+    /// Every setting, and the address in use
+    Ls,
+    /// Save an address, such as `spacestation-backend-url https://station.example.com`
+    Set {
+        #[arg(value_parser = SETTINGS.map(|setting| setting.name))]
+        name: String,
+        url: String,
+    },
+    /// Go back to the default
+    Unset {
+        #[arg(value_parser = SETTINGS.map(|setting| setting.name))]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Daemon {
     /// Run the ingest daemon in the foreground
     Run,
@@ -344,6 +368,7 @@ fn main() {
             Cmd::Login { .. }
             | Cmd::Auth { .. }
             | Cmd::Logout
+            | Cmd::Config(_)
             | Cmd::Daemon { .. }
             | Cmd::Record { .. }
             | Cmd::Monitor { .. },
@@ -354,15 +379,19 @@ fn main() {
         (_, None, None) => Acting::Stored,
     };
     let home = space_station::default_home();
-    let auth_home = profile_home(&home, cli.profile.as_deref(), &space_station::default_url());
-    let prior_auth = auth_home.as_ref().ok().and_then(|home| store::load(home).ok());
-    let result = auth_home.as_ref().map_err(|e| Error::Local(e.to_string())).and_then(|_| run(cli, &home));
+    let url = settings::address(&endpoints::BACKEND, cli.spacestation_backend_url.take());
+    let auth_home = url.and_then(|url| Ok((profile_home(&home, cli.profile.as_deref(), &url)?, url)));
+    let prior_auth = auth_home.as_ref().ok().and_then(|(home, _)| store::load(home).ok());
+    let result = match &auth_home {
+        Ok((auth_home, url)) => run(cli, &home, auth_home, url),
+        Err(e) => Err(Error::Local(e.to_string())),
+    };
     if let Err(e) = result {
         let refused = match (acting, &e) {
             (Acting::Stored, error)
                 if session_ended(error)
                     && prior_auth.as_ref().is_some_and(|seen| {
-                        auth_home.as_ref().is_ok_and(|home| store::forget(home, Some(seen)).is_ok())
+                        auth_home.as_ref().is_ok_and(|(home, _)| store::forget(home, Some(seen)).is_ok())
                     }) =>
             {
                 out::EXPIRED
@@ -468,18 +497,16 @@ fn profile_home(home: &Path, profile: Option<&str>, url: &str) -> Result<PathBuf
     Ok(home.join("accounts").join(space_station::shared::secrets::sha256_hex(url)).join(profile))
 }
 
-fn run(cli: Cli, home: &Path) -> Result<(), Error> {
-    let Cli { cmd, json: as_json, api_key, access_token, profile } = cli;
-    let auth_home = profile_home(home, profile.as_deref(), &space_station::default_url())?;
-    let url = space_station::default_url();
+fn run(cli: Cli, home: &Path, auth_home: &Path, url: &str) -> Result<(), Error> {
+    let Cli { cmd, json: as_json, api_key, access_token, .. } = cli;
     let space = || -> Result<Space, Error> {
         let auth = match (&api_key, &access_token) {
             (Some(key), _) => Auth::api_key(key),
             (None, Some(token)) => Auth::access_token(token),
             (None, None) => {
-                let stored = store::load(&auth_home)?;
+                let stored = store::load(auth_home)?;
                 if stored.auth.is_expired() {
-                    store::forget(&auth_home, Some(&stored))?;
+                    store::forget(auth_home, Some(&stored))?;
                     return Err(Error::Api {
                         status: 401,
                         code: "session_expired".into(),
@@ -489,25 +516,25 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
                 stored.auth
             }
         };
-        Space::new(&url, auth)
+        Space::new(url, auth)
     };
     match cmd {
         Cmd::Login { token, slt_stdin, no_browser, status } => {
             if status {
-                return login_status(&auth_home, &url, as_json);
+                return login_status(auth_home, url, as_json);
             }
             if let Some(token) = if slt_stdin { Some("-".into()) } else { token } {
                 let slt = if token == "-" { stdin()? } else { token };
-                return signed_in(&auth_home, &url, space_station::exchange(&url, &slt)?);
+                return signed_in(auth_home, url, space_station::exchange(url, &slt)?);
             }
-            let auth = space_station::login(&url, |link| {
+            let auth = space_station::login(url, |link| {
                 let opened = !no_browser && out::open(link);
                 eprintln!(
                     "{}\n{link}",
                     if opened { "waiting for the browser; if none opened:" } else { "open this to sign in:" }
                 )
             })?;
-            signed_in(&auth_home, &url, auth)?
+            signed_in(auth_home, url, auth)?
         }
         Cmd::Auth { token } => {
             let slt = match setting(token, "SPACE_STATION_TOKEN").as_deref() {
@@ -517,15 +544,15 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
                     return Err(Error::Local("no token: pass one, `-` for stdin, or set $SPACE_STATION_TOKEN".into()));
                 }
             };
-            signed_in(&auth_home, &url, space_station::exchange(&url, &slt)?)?
+            signed_in(auth_home, url, space_station::exchange(url, &slt)?)?
         }
         Cmd::Logout => {
-            let Ok(stored) = store::load(&auth_home) else {
+            let Ok(stored) = store::load(auth_home) else {
                 eprintln!("nobody is signed in");
                 return Ok(());
             };
-            let ended = Space::new(&url, stored.auth.clone())?.logout();
-            store::forget(&auth_home, Some(&stored))?;
+            let ended = Space::new(url, stored.auth.clone())?.logout();
+            store::forget(auth_home, Some(&stored))?;
             match ended {
                 Ok(()) => eprintln!("the stored credential is gone"),
                 Err(e) => {
@@ -543,7 +570,7 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
                     eprintln!("using: {what} from --access-token / $SPACE_STATION_ACCESS_TOKEN")
                 }
                 (None, None) => {
-                    if let Ok(stored) = store::load(&auth_home) {
+                    if let Ok(stored) = store::load(auth_home) {
                         eprintln!("stored: {}", stored.auth.describe());
                     }
                 }
@@ -712,7 +739,7 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
             let value = serde_json::from_str::<Value>(&data)
                 .map_err(|e| Error::Local(format!("record must be valid JSON: {e}")))?;
             let (errors, received) = std::sync::mpsc::channel();
-            let client = recorder(table_key, &url, home, move |e| {
+            let client = recorder(table_key, url, home, move |e| {
                 let _ = errors.send(e);
             })?;
             client.record(value);
@@ -739,7 +766,7 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
             eprintln!("record delivered to the server or saved by the running daemon");
         }
         Cmd::Monitor { table_key, every } => {
-            let client = recorder(table_key, &url, home, |e| eprintln!("spacestation monitor: {e}"))?;
+            let client = recorder(table_key, url, home, |e| eprintln!("spacestation monitor: {e}"))?;
             let mut monitor = Monitor::new();
             eprintln!("recording this machine every {every:?}; Ctrl-C stops");
             thread::sleep(Duration::from_secs(1));
@@ -753,10 +780,33 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
             }
         }
         Cmd::Errors => out::json(&space()?.dev_errors()?)?,
+        Cmd::Config(Config::Ls) => {
+            let saved = settings::load(home)?;
+            let row = |setting: Endpoint| {
+                let used = settings::address(&setting, None)?;
+                Ok(serde_json::json!({"name": setting.name, "saved": saved.get(setting.name), "used": used}))
+            };
+            let rows = SETTINGS.into_iter().map(row).collect::<Result<Vec<_>, Error>>()?;
+            out::rows(&rows, CONFIG, as_json, "spacestation config set <NAME> <URL>")?
+        }
+        Cmd::Config(Config::Set { name, url }) => {
+            let mut saved = settings::load(home)?;
+            let url = endpoints::checked(&url).map_err(Error::Local)?;
+            saved.insert(name.clone(), url.clone());
+            settings::save(home, &saved)?;
+            eprintln!("{name} is now {url}; restart a running daemon, and sign in there with `spacestation login`")
+        }
+        Cmd::Config(Config::Unset { name }) => {
+            let mut saved = settings::load(home)?;
+            saved.remove(&name);
+            settings::save(home, &saved)?;
+            eprintln!("{name} is the default again; restart a running daemon")
+        }
         Cmd::Accounts => out::json(&serde_json::json!({
             "app_id": APP_ID,
             "name": "Space Station",
-            "accounts_url": "https://accounts.teamofsilicons.com",
+            "backend_url": url,
+            "accounts_url": settings::address(&endpoints::ACCOUNTS_PAGES, None)?,
             "publisher": "si:tos",
             "repository": REPOSITORY,
             "docs": DOCS,
@@ -787,7 +837,7 @@ fn run(cli: Cli, home: &Path) -> Result<(), Error> {
             }
         }
         Cmd::Daemon { cmd } => match cmd.unwrap_or(Daemon::Run) {
-            Daemon::Run => daemon::run(daemon::Config { home: home.to_path_buf(), url: url.clone() })?,
+            Daemon::Run => daemon::run(daemon::Config { home: home.to_path_buf(), url: url.into() })?,
             Daemon::Status => out::json(&daemon::status(home)?)?,
             Daemon::Retry { table_key } => {
                 let count = daemon::retry(home, table_key.as_deref())?;

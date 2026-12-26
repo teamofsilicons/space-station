@@ -97,10 +97,10 @@ Do not put secrets in those scripts or print the runtime environment.
 
 For the frontend, run `npm --prefix apps/web run build`. Vercel uses `apps/web` as the project
 root. Upload only frontend source, public assets and project configuration: do not upload the
-repository's `.local`, environment files, Cargo targets or credentials. `next.config.ts` proxies
-`/api/*` (the Accounts webhook endpoint included) and sets the response headers; every non-public route serves the station.
-The browser connects directly to the API's WSS endpoint. Session and login cookies are Secure,
-HttpOnly and scoped to `spacestation.teamofsilicons.com`, so both application hosts share them.
+repository's `.local`, environment files, Cargo targets or credentials. Nothing at the
+page address leads to the API: browsers, programs, Accounts and its webhooks all call
+`backend.spacestation.teamofsilicons.com`. Session and login cookies are Secure, HttpOnly and
+belong to that host alone.
 
 ## Operations and recovery
 
@@ -143,9 +143,11 @@ records that have not yet reached ClickHouse.
 
 The app ID is `spacestation`, authored by `si:tos`. Manage catalog details and releases through `silicon-apps`; manage sign-in through Silicon Developer or `silicon-accounts app`.
 
-- Callback: `https://spacestation.teamofsilicons.com/api/auth/callback`.
-- Signed webhook: `https://spacestation.teamofsilicons.com/api/accounts/webhook`.
-- Runtime: `SILICON_ACCOUNTS_URL`, `SILICON_ACCOUNTS_APP_ID`, `SILICON_ACCOUNTS_APP_SECRET`, and `SILICON_ACCOUNTS_WEBHOOK_SECRET`.
+- Callback: `https://backend.spacestation.teamofsilicons.com/api/auth/callback`.
+- Signed webhook: `https://backend.spacestation.teamofsilicons.com/api/accounts/webhook`.
+- Runtime: `SILICON_ACCOUNTS_APP_ID`, `SILICON_ACCOUNTS_APP_SECRET`, and `SILICON_ACCOUNTS_WEBHOOK_SECRET`.
+
+`SS_ORIGIN` and `SILICON_ACCOUNTS_URL` are the names of 0.6 and earlier. The backend does not start with only those set: add `SILICON_SPACESTATION_URL` and `SILICON_ACCOUNTS_BACKEND_URL` to the secret beside them, and keep the old ones for as long as a rollback to such a version may be needed.
 
 Credentials live in AWS Secrets Manager and the root-readable runtime environment. After changing the secret, refresh that file before restarting the API. Do not print tokens or copy credentials into SSM command text. Use `silicon-accounts app webhook deliveries` to inspect delivery status and `app webhook replay --failed` to retry after a receiver repair.
 

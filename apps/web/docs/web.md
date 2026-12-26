@@ -79,7 +79,7 @@ without that answer counts as a failure, and the browser keeps the events.
 | option of `collect` | |
 |---|---|
 | `tables` | table keys by the names the browser uses |
-| `url` | Space Station's address; default `$SPACE_STATION_URL`, else the hosted one |
+| `url` | Space Station's address; default `$SILICON_SPACESTATION_BACKEND_URL`, else the hosted one |
 | `origins` | other origins whose pages may post, such as `https://www.example.com`. Your own site always may |
 | `ip` | `'truncated'` (default: `203.0.113.0`, `2001:db8:85a3::`), `'full'` or `false` |
 | `geo` | `false` ignores the location headers of Vercel, Cloudflare, CloudFront and Netlify |

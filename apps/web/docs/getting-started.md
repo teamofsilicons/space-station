@@ -97,7 +97,7 @@ returns, the record outlives your process. `flush()` and `Drop` wait, at most 5 
 server has everything this client recorded, so a program that records once and exits still
 delivers. If the server cannot be reached in that time `flush()` returns `false`, and the next
 client or daemon on the machine sends what is left. Point the crate at your Space Station with
-`SpaceClient::builder(key).url(..)` or `SPACE_STATION_URL`; the default is the public host.
+`SpaceClient::builder(key).url(..)` or `SILICON_SPACESTATION_BACKEND_URL`; the default is the public host.
 
 For a website or web app, use the [browser package](/docs/web). It keeps every event in the browser
 until it is delivered, and your table keys on your server.

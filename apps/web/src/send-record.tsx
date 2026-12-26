@@ -3,6 +3,7 @@
 // it can be pasted as it is.
 import { useState } from "react";
 import { CodeBlock } from "@teamofsilicons/silicon-ui/code-block";
+import { backendUrl } from "../lib/endpoints";
 import { Segmented } from "./ui";
 
 const RECORD = '{"id":"o-42","customer":"ada","amount":12.5}';
@@ -27,7 +28,7 @@ export function SendRecord(p: { table: string; secret?: string }) {
         language="sh"
         code={
           how === "http"
-            ? `curl '${location.origin}/api/ingest' \\\n  -H 'content-type: application/json' \\\n  -d '${batch}'`
+            ? `curl '${backendUrl()}/api/ingest' \\\n  -H 'content-type: application/json' \\\n  -d '${batch}'`
             : `silicon-apps install spacestation\nexport SPACE_STATION_TABLE_KEY='${key}'\nspacestation record '${RECORD}'`
         }
       />

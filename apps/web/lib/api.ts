@@ -1,6 +1,8 @@
-// The one way pages talk to the backend: same-origin `/api`, JSON in, JSON out, `{error}` thrown
-// as `ApiError`. Also the response shapes the pages rely on.
+// The one way pages talk to the backend: `/api` at its own address, with the session cookie that only
+// it can read, JSON in, JSON out, `{error}` thrown as `ApiError`. Also the response shapes the pages
+// rely on.
 
+import { backendUrl } from "./endpoints";
 import type { NotificationDef } from "./notification-def";
 
 export class ApiError extends Error {
@@ -38,8 +40,9 @@ export async function api<T = void>(
   body?: unknown,
 ): Promise<T> {
   const context = accountContext;
-  const res = await fetch(`/api${path}`, {
+  const res = await fetch(`${backendUrl()}/api${path}`, {
     method,
+    credentials: "include",
     // A reading that hangs would hold up its polls; a change is left to finish.
     signal: method === "GET" ? AbortSignal.timeout(30_000) : undefined,
     headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...(context ? { "x-spacestation-context": context } : {}) },
@@ -64,16 +67,11 @@ export async function api<T = void>(
   throw new ApiError(data.error.code, data.error.message, res.status);
 }
 
-export function wsUrl(override?: string) {
-  const base =
-    override || process.env.NEXT_PUBLIC_WS_URL ||
-    (location.hostname === "localhost"
-      ? "ws://localhost:8080/api/ws"
-      : "wss://backend.spacestation.teamofsilicons.com/api/ws");
-  return `${base}/mission-control${accountContext ? `?account_context=${encodeURIComponent(accountContext)}` : ""}`;
+export function wsUrl() {
+  return `${backendUrl().replace("http", "ws")}/api/ws/mission-control${accountContext ? `?account_context=${encodeURIComponent(accountContext)}` : ""}`;
 }
 
-/** The selected Silicon Accounts identity; secrets stay in the HTTP-only session cookie. */
+/** The selected Silicon Accounts identity; secrets stay in the backend's HTTP-only session cookie. */
 export type SavedContext = { context_id: string; actor: string; uuid: string; expires_at: string; selected: boolean };
 export type Me = {
   context_id: string;
