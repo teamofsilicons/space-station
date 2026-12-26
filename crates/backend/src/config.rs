@@ -1,5 +1,5 @@
 //! Everything the server takes from the environment, read once at boot into `Config`, with a
-//! `.env` in the working directory underneath it and the address flags above it. One clear error
+//! `.env` in the working directory underneath it in a debug build, and the address flags above it. One clear error
 //! names the first variable that is missing or malformed; nothing else reads `env`.
 
 use std::collections::HashMap;
@@ -23,6 +23,8 @@ pub struct Config {
     pub clickhouse_url: Url,
     pub clickhouse_query_password: String,
     pub database_url: String,
+    /// The most connections this process has to Postgres: every copy has as many.
+    pub database_connections: u32,
     pub redis_url: String,
     /// The Silicon Accounts to use. It says itself where its sign-in page is.
     pub accounts_backend_url: String,
@@ -40,7 +42,9 @@ impl Config {
     /// `args` are the program's arguments, without its name.
     pub fn from_env(args: impl Iterator<Item = String>) -> Result<Config, String> {
         let flags = flags(args)?;
-        let env = dotenv(Path::new(".env"), |name| std::env::var(name).ok());
+        // What is deployed takes its settings from the environment and nowhere else.
+        let file = if cfg!(debug_assertions) { ".env" } else { "" };
+        let env = dotenv(Path::new(file), |name| std::env::var(name).ok());
         Self::from_vars(|name| flags.get(name).cloned().or_else(|| env(name)))
     }
 
@@ -49,6 +53,7 @@ impl Config {
         let optional = |name: &str| var(name).filter(|v| !v.is_empty());
         let need = |name: &str| optional(name).ok_or_else(|| format!("{name} is not set"));
         let port = var("PORT").map_or(Ok(8080), |p| p.parse::<u16>().map_err(|_| "PORT must be a port number"))?;
+        let connections = var("DATABASE_CONNECTIONS").map_or(Some(5), |n| n.parse().ok().filter(|n| *n >= 2));
         let address = |endpoint: Endpoint| endpoint.resolve(None, &var, None);
         // The two addresses of Space Station itself are compared with what browsers send.
         let origin = |endpoint: Endpoint| {
@@ -92,6 +97,7 @@ impl Config {
             clickhouse_url,
             clickhouse_query_password: need("CLICKHOUSE_QUERY_PASSWORD")?,
             database_url: need("DATABASE_URL")?,
+            database_connections: connections.ok_or("DATABASE_CONNECTIONS must be a number, at least 2")?,
             redis_url: need("REDIS_URL")?,
             accounts_backend_url: address(ACCOUNTS_BACKEND)?,
             accounts_app_id,

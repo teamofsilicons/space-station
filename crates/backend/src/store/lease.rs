@@ -1,6 +1,8 @@
 //! The engine lease: `SET lease:engine NX PX 5000`, renewed every 2 s, so exactly one process
 //! runs the flusher and the notification engine. Holders watch `held()`; a failed renewal flips
-//! it to false at once. `release` hands the lease over on shutdown. Every change of hands is one
+//! it to false at once. A process that was frozen learns that late, so what must never happen twice
+//! names its `term`, the id under which the lease was won, and is refused once that is over.
+//! `release` hands the lease over on shutdown. Every change of hands is one
 //! `info` line — acquired, lost, passive behind another holder — because those are the moments an
 //! operator reading the log needs to see; the healthy steady state says nothing.
 
@@ -11,7 +13,7 @@ use redis::{AsyncCommands, ExistenceCheck, Script, SetExpiry, SetOptions};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-const KEY: &str = "lease:engine";
+pub const KEY: &str = "lease:engine";
 const TTL_MS: u64 = 5_000;
 const RENEW_EVERY: Duration = Duration::from_secs(2);
 /// An answer later than this counts as a loss: by the next one the key could be someone else's.
@@ -23,7 +25,8 @@ const RELEASE: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redi
 
 #[derive(Clone)]
 pub struct Lease {
-    held: watch::Receiver<bool>,
+    /// A new id each time the lease is won, `None` while it is not ours.
+    term: watch::Receiver<Option<Uuid>>,
     release: watch::Sender<bool>,
     /// Set once the loop has let go of the key.
     done: watch::Receiver<bool>,
@@ -32,15 +35,20 @@ pub struct Lease {
 impl Lease {
     /// Starts competing for the lease in the background.
     pub fn start(mut redis: ConnectionManager) -> Lease {
-        let (held_tx, held) = watch::channel(false);
+        let (term_tx, term) = watch::channel(None);
         let (release, mut released) = watch::channel(false);
         let (done_tx, done) = watch::channel(false);
         tokio::spawn(async move {
-            let id = Uuid::new_v4().to_string();
             let mut was: Option<bool> = None;
             loop {
-                let held = *held_tx.borrow();
-                let ask = async { if held { renew(&mut redis, &id).await } else { acquire(&mut redis, &id).await } };
+                let held: Option<Uuid> = *term_tx.borrow();
+                let id = held.unwrap_or_else(Uuid::new_v4);
+                let ask = async {
+                    match held {
+                        Some(_) => renew(&mut redis, id).await,
+                        None => acquire(&mut redis, id).await,
+                    }
+                };
                 let holding = tokio::time::timeout(ANSWER_WITHIN, ask).await.unwrap_or(false);
                 match (was, holding) {
                     (Some(true), true) | (Some(false), false) => {}
@@ -49,23 +57,30 @@ impl Lease {
                     (_, true) => tracing::info!("engine lease acquired: this instance flushes and fires notifications"),
                 }
                 was = Some(holding);
-                held_tx.send_if_modified(|h| std::mem::replace(h, holding) != holding);
+                let now = holding.then_some(id);
+                term_tx.send_if_modified(|term| std::mem::replace(term, now) != now);
                 tokio::select! { _ = tokio::time::sleep(RENEW_EVERY) => {}, _ = released.changed() => break }
             }
-            let _: Result<i64, _> = Script::new(RELEASE).key(KEY).arg(&id).invoke_async(&mut redis).await;
-            held_tx.send_replace(false);
+            if let Some(id) = term_tx.send_replace(None) {
+                let _: Result<i64, _> =
+                    Script::new(RELEASE).key(KEY).arg(id.to_string()).invoke_async(&mut redis).await;
+            }
             done_tx.send_replace(true);
         });
-        Lease { held, release, done }
+        Lease { term, release, done }
     }
 
     pub fn held(&self) -> bool {
-        *self.held.borrow()
+        self.term().is_some()
     }
 
-    /// Resolves when `held()` flips either way.
+    pub fn term(&self) -> Option<Uuid> {
+        *self.term.borrow()
+    }
+
+    /// Resolves when the lease is won or lost.
     pub async fn changed(&mut self) {
-        let _ = self.held.changed().await;
+        let _ = self.term.changed().await;
     }
 
     /// Lets go of the lease and returns once the key is gone (or was never ours).
@@ -80,11 +95,11 @@ impl Lease {
     }
 }
 
-async fn acquire(redis: &mut ConnectionManager, id: &str) -> bool {
+async fn acquire(redis: &mut ConnectionManager, id: Uuid) -> bool {
     let options = SetOptions::default().conditional_set(ExistenceCheck::NX).with_expiration(SetExpiry::PX(TTL_MS));
-    matches!(redis.set_options::<_, _, Option<String>>(KEY, id, options).await, Ok(Some(_)))
+    matches!(redis.set_options::<_, _, Option<String>>(KEY, id.to_string(), options).await, Ok(Some(_)))
 }
 
-async fn renew(redis: &mut ConnectionManager, id: &str) -> bool {
-    matches!(Script::new(RENEW).key(KEY).arg(id).arg(TTL_MS).invoke_async::<i64>(redis).await, Ok(1))
+async fn renew(redis: &mut ConnectionManager, id: Uuid) -> bool {
+    matches!(Script::new(RENEW).key(KEY).arg(id.to_string()).arg(TTL_MS).invoke_async::<i64>(redis).await, Ok(1))
 }

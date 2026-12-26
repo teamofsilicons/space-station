@@ -21,7 +21,7 @@ sqlparser = { version = "0.62", features = ["visitor"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls"] }
 http = "1"
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "migrate"] }

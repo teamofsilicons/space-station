@@ -83,7 +83,7 @@ impl Gate {
 const BOOTSTRAP: [&str; 7] = [
     "CREATE TABLE IF NOT EXISTS records (org_id LowCardinality(String), table_id LowCardinality(String), \
      cursor UInt64, record_id UUID, event_ts_ms Int64, registered_ts_ms Int64, metadata JSON, record JSON) \
-     ENGINE = MergeTree ORDER BY (org_id, table_id, event_ts_ms) SETTINGS non_replicated_deduplication_window = 100",
+     ENGINE = MergeTree ORDER BY (org_id, table_id, event_ts_ms) SETTINGS non_replicated_deduplication_window = 10000",
     "CREATE SETTINGS PROFILE IF NOT EXISTS ss_query SETTINGS {profile}",
     "ALTER SETTINGS PROFILE ss_query SETTINGS {profile}",
     "CREATE USER IF NOT EXISTS ss_query IDENTIFIED WITH sha256_password BY '{password}' SETTINGS PROFILE 'ss_query'",
@@ -110,8 +110,11 @@ const PROFILE: &str = "readonly = 1 CONST, allow_ddl = 0 CONST, max_execution_ti
 /// queries fast and what a merge of a few parts runs out of memory on. So parts keep all columns in
 /// one file until they are big, merges take one column after the other and few parts at once, and
 /// past 256 paths the rarest share a column: an app that uses ids as keys costs only itself.
+///
+/// A copy of the server that was frozen sends its insert again whenever it wakes up: ten thousand
+/// flushes are hours.
 const LAYOUT: [&str; 4] = [
-    "ALTER TABLE records MODIFY SETTING lightweight_mutation_projection_mode = 'rebuild', \
+    "ALTER TABLE records MODIFY SETTING non_replicated_deduplication_window = 10000, lightweight_mutation_projection_mode = 'rebuild', \
      min_bytes_for_wide_part = 134217728, max_parts_to_merge_at_once = 10, \
      vertical_merge_algorithm_min_columns_to_activate = 1, vertical_merge_algorithm_min_rows_to_activate = 1, \
      merge_max_dynamic_subcolumns_in_wide_part = 256, merge_max_dynamic_subcolumns_in_compact_part = 256",
@@ -152,7 +155,7 @@ impl Clickhouse {
     }
 
     /// What the server cannot do without, then the layout, which it can: a layout change that
-    /// fails is logged and tried again at the next start.
+    /// fails is logged and tried again by the next `migrate`.
     pub async fn bootstrap(&self, query_password: &str) -> Result<(), ChError> {
         let password = query_password.replace('\\', "\\\\").replace('\'', "\\'");
         for statement in BOOTSTRAP {

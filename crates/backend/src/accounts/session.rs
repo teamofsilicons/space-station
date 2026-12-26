@@ -14,7 +14,7 @@ use crate::{
         ApiError, AppState, Json, Query,
         auth::{bad_origin, bearer, origin_ok},
     },
-    notifications::engine,
+    news::{self, News},
 };
 use axum::{
     Router,
@@ -395,17 +395,15 @@ async fn open(
         .bind(&id_hash).bind(account.uuid).bind(&account.id).bind(account.kind.as_str()).bind(crypto::seal(&state.cfg.key,&tokens.oat)).bind(crypto::seal(&state.cfg.key,&tokens.ort)).bind(tokens.access_expires_at).bind(tokens.expires_at).bind(&group).bind(crypto::seal(&state.cfg.key,&secret)).bind(&state.accounts.world).execute(&mut *tx).await?;
     tx.commit().await?;
     if revived || renamed {
-        state.accounts.forget(account.uuid);
-        engine::changed();
+        news::tell(state, vec![News::Account(account.uuid), News::Notifications]).await;
     }
     Ok(secret)
 }
 /// The session behind a secret, from memory while it is trusted.
 ///
-/// Worst-case staleness: logout, refresh, sign-out notices and account changes handled by this
-/// process apply at once. A sign-out at Accounts whose notice never came, or a change made by the
-/// other backend while a deploy hands over, is seen within `MARGIN` (60 s) of the last check: the
-/// promise sessions already had, because the cached answer ends when that check does.
+/// Worst-case staleness: logout, refresh, sign-out notices and account changes apply at once, in
+/// every copy. A sign-out at Accounts whose notice never came is seen within `MARGIN` (60 s) of the
+/// last check: the promise sessions already had, because the cached answer ends when that check does.
 pub async fn load(state: &AppState, secret: &str) -> Result<Session, ApiError> {
     let id = sha256_hex(secret);
     state.accounts.sessions.get(&id, || settle(state.clone(), id.clone())).await
@@ -480,8 +478,7 @@ async fn refresh(state: &AppState, id: &str, s: &Stored) -> Result<(), ApiError>
             let renamed = rename(&mut tx, s.uuid, &tokens.account.id, started).await?;
             tx.commit().await?;
             if renamed {
-                state.accounts.forget(s.uuid);
-                engine::changed();
+                news::tell(state, vec![News::Account(s.uuid), News::Notifications]).await;
             }
             Ok(())
         }
@@ -547,13 +544,13 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
                 .bind(&id)
                 .fetch_optional(&state.store.pg)
                 .await?;
-        state.accounts.sessions.forget(&id);
+        news::tell(&state, vec![News::Session(id)]).await;
         // A token another Accounts issued, before the address changed, is not this one's to see.
         let token = gone.filter(|(_, world)| *world == state.accounts.world).map(|(token, _)| token);
         if let Some(token) = token.and_then(|t| crypto::open(&state.cfg.key, &t)) {
-            let state = state.clone();
-            tokio::spawn(async move {
-                if let Err(e) = state.accounts.revoke(&token).await {
+            let worker = state.clone();
+            state.spawn(async move {
+                if let Err(e) = worker.accounts.revoke(&token).await {
                     tracing::warn!("account logout revocation unavailable: {e:?}");
                 }
             });

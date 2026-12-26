@@ -1,5 +1,6 @@
 //! Trigger fan-out. Subscriptions and notifications register `(org, table, where)` with a
-//! channel; after a flush each distinct registration gets one answer for everyone who holds it.
+//! channel; after a flush, by whichever copy, each distinct registration gets one answer for everyone
+//! in this process who holds it.
 //! Without a `where`, new rows are the answer; with one, `trigger_sql` is probed over
 //! `(from, to]`. Accounts are answered side by side, each one probe at a time, so a slow `where`
 //! holds up its own account only. Flushes that land while probes run are folded into the account's
@@ -14,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tokio::sync::Semaphore;
-use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::http::AppState;
@@ -119,6 +119,18 @@ impl Registry {
         Some(keys)
     }
 
+    /// Something may have landed unheard: everybody who registered looks, as after a hit.
+    pub fn look_again(&self) {
+        let each = |((org, table), wheres): (&(String, String), &HashMap<Option<String>, Senders>)| {
+            let key = |where_: &Option<String>| Key { org: org.clone(), table: table.clone(), where_: where_.clone() };
+            wheres.keys().map(key).collect::<Vec<_>>()
+        };
+        let keys: Vec<Key> = lock(&self.inner).subs.iter().flat_map(each).collect();
+        for key in keys {
+            self.hit(key, 0, 0);
+        }
+    }
+
     fn hit(&self, key: Key, from: u64, to: u64) {
         let inner = lock(&self.inner);
         let senders = inner.subs.get(&(key.org.clone(), key.table.clone())).and_then(|w| w.get(&key.where_));
@@ -129,22 +141,16 @@ impl Registry {
     }
 }
 
-/// Runs the fan-out on the store's `Flushed` stream for the life of the process.
-pub fn start(state: AppState) {
-    tokio::spawn(async move {
-        let mut flushes = state.store.flushed.subscribe();
-        loop {
-            match flushes.recv().await {
-                Ok(landed) => {
-                    for org in fold(&mut lock(&state.triggers.inner).landed, &landed) {
-                        tokio::spawn(answer(state.clone(), org));
-                    }
-                }
-                Err(RecvError::Lagged(n)) => tracing::warn!("trigger fan-out skipped {n} flushes"),
-                Err(RecvError::Closed) => return,
-            }
-        }
-    });
+/// A flush landed, here or in another copy. Whoever is told of it reads up to it at once, so the
+/// watermarks go first.
+pub fn landed(state: &AppState, flushes: &[Flushed]) {
+    for f in flushes {
+        state.store.watermarks.landed(&f.org, &f.table, f.to);
+    }
+    let idle = fold(&mut lock(&state.triggers.inner).landed, flushes);
+    for org in idle {
+        tokio::spawn(answer(state.clone(), org));
+    }
 }
 
 /// One `(from, to]` per table, however many flushes it took. Returns the accounts that had nothing

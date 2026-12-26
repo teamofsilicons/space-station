@@ -16,6 +16,7 @@ use space_station_shared::secrets::{sha256_hex, table_key, valid_table_id};
 use crate::accounts::Identity;
 use crate::http::auth::Auth;
 use crate::http::{ApiError, AppState, Json, Path, Query};
+use crate::news::{self, News};
 use crate::{access, activity, dev_errors};
 
 pub fn routes() -> Router<AppState> {
@@ -112,7 +113,7 @@ async fn create(
         }
         other => other?,
     };
-    access::forget(&state, &me.org);
+    news::tell(&state, vec![News::Tables(me.org.clone())]).await;
     Ok((StatusCode::CREATED, Json(json!({"key": key}))))
 }
 
@@ -133,7 +134,7 @@ async fn update(
     let access = Value::from(access::with_actor(body.access, &me.id));
     let update = sqlx::query("UPDATE tables SET access = $3 WHERE org = $1 AND id = $2");
     update.bind(&me.org).bind(&table).bind(&access).execute(&state.store.pg).await?;
-    access::forget(&state, &me.org);
+    news::tell(&state, vec![News::Tables(me.org.clone())]).await;
     let totals = activity::totals(&state, &me.org).await?;
     Ok(Json(item(Row { access, ..row }, &totals)))
 }
@@ -149,8 +150,7 @@ async fn retire(State(state): State<AppState>, auth: Auth, Path(table): Path<Str
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found("table"));
     }
-    state.keys.forget(&row.key_hash);
-    access::forget(&state, &me.org);
+    news::tell(&state, vec![News::Key(row.key_hash), News::Tables(me.org.clone())]).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -169,8 +169,7 @@ async fn unretire(
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found("table"));
     }
-    state.keys.forget(&row.key_hash);
-    access::forget(&state, &me.org);
+    news::tell(&state, vec![News::Key(row.key_hash), News::Tables(me.org.clone())]).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -180,7 +179,7 @@ async fn rotate(State(state): State<AppState>, auth: Auth, Path(table): Path<Str
     let key = table_key(&table);
     let update = sqlx::query("UPDATE tables SET key_hash = $3, key_rotated_at = now() WHERE org = $1 AND id = $2");
     update.bind(&me.org).bind(&table).bind(sha256_hex(&key)).execute(&state.store.pg).await?;
-    state.keys.forget(&row.key_hash);
+    news::tell(&state, vec![News::Key(row.key_hash)]).await;
     Ok(Json(json!({"key": key})))
 }
 
@@ -194,8 +193,7 @@ async fn remove(State(state): State<AppState>, auth: Auth, Path(table): Path<Str
         .bind(&table)
         .execute(&state.store.pg)
         .await?;
-    state.keys.forget(&row.key_hash);
-    access::forget(&state, &me.org);
+    news::tell(&state, vec![News::Key(row.key_hash), News::Tables(me.org.clone())]).await;
     drop_records(state.clone(), me.org.clone(), table);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -203,7 +201,7 @@ async fn remove(State(state): State<AppState>, auth: Auth, Path(table): Path<Str
 /// `DELETE FROM records` for a dropped table. A ClickHouse delete is a mutation, so nobody waits
 /// for it; a failure becomes a dev error for the account rather than silence.
 fn drop_records(state: AppState, org: String, table: String) {
-    tokio::spawn(async move {
+    state.clone().spawn(async move {
         let sql = "DELETE FROM records WHERE org_id = {org:String} AND table_id = {table:String}";
         if let Err(e) = state.store.ch.query_admin(sql, &[("org", &org), ("table", &table)]).await {
             let message = format!("the records of table {table} were not deleted: {e}");

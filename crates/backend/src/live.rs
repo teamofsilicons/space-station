@@ -2,7 +2,7 @@
 //! (a cookie under the Origin rule, or an `sscli-`/`spacewindow-` bearer) and re-checked every 60 s;
 //! `subscribe` registers triggers and answers watermarks, hits become `trigger` frames, `state`
 //! stores a processor's SiliconJSON for the current version, and `Hub` is how notifications reach
-//! every socket whose actor they name.
+//! every socket of this copy whose actor they name.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -53,12 +53,13 @@ struct Socket {
 }
 
 impl Hub {
-    /// `frame` to every socket in `org` whose actor the recipients name.
-    pub fn notify(&self, org: &str, recipients: &[String], frame: &Value) {
-        let text = frame.to_string();
+    /// `frames` to every socket in `org` whose actor the recipients name.
+    pub fn notify(&self, org: &str, recipients: &[String], frames: &[Value]) {
         for socket in lock(&self.sockets).get(org).into_iter().flat_map(HashMap::values) {
             if access::matches(&socket.identity, recipients) {
-                let _ = socket.tx.send(text.clone());
+                for frame in frames {
+                    let _ = socket.tx.send(frame.to_string());
+                }
             }
         }
     }
@@ -108,11 +109,24 @@ async fn upgrade(
     if let Some(context) = q.get("account_context").and_then(|s| s.parse().ok()) {
         headers.insert("x-spacestation-context", context);
     }
+    let hold = state.hold();
     ws.max_message_size(WS_MAX_MESSAGE)
         .max_frame_size(WS_MAX_MESSAGE)
         .read_buffer_size(WS_BUFFER)
         .write_buffer_size(WS_BUFFER)
-        .on_upgrade(move |socket| session(socket, state, headers, org))
+        .on_upgrade(async move |socket| {
+            session(socket, state, headers, org).await;
+            drop(hold);
+        })
+}
+
+/// 1012 is "service restart": every client of ours connects again, after a pause, to another copy.
+pub async fn restart(mut socket: WebSocket) {
+    let frame = CloseFrame { code: 1012, reason: "restarting, connect again".into() };
+    let _ = socket.send(Message::Close(Some(frame))).await;
+    // Closing with something left to read could cost the other side the frame.
+    let _ =
+        tokio::time::timeout(Duration::from_secs(1), async { while let Some(Ok(_)) = socket.recv().await {} }).await;
 }
 
 /// 4401 and 4403 mean "this credential, this actor": a client that reconnects with the same one
@@ -156,7 +170,7 @@ async fn session(mut socket: WebSocket, state: AppState, headers: HeaderMap, org
     // membership is revoked even when it never sends another application frame.
     let mut auth_check = tokio::time::interval_at(tokio::time::Instant::now() + CACHE_TTL, CACHE_TTL);
     let mut awaiting_pong = false;
-    let mut stop = state.stop.clone();
+    let mut closing = state.closing.clone();
     loop {
         let reply = tokio::select! {
             message = socket.recv() => match message {
@@ -206,7 +220,7 @@ async fn session(mut socket: WebSocket, state: AppState, headers: HeaderMap, org
                 }
                 None
             }
-            _ = stop.changed() => break,
+            _ = closing.changed() => return restart(socket).await,
         };
         if let Some(reply) = reply
             && socket.send(Message::Text(reply.to_string().into())).await.is_err()

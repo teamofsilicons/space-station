@@ -6,6 +6,7 @@ pub mod auth;
 
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use axum::Router;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
@@ -17,7 +18,7 @@ use axum::routing::get;
 use serde::Serialize;
 use serde_json::json;
 use serde_json::value::RawValue;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::SizeAbove;
@@ -40,8 +41,17 @@ pub struct Inner {
     pub store: Store,
     pub accounts: accounts::Client,
     pub lease: Lease,
-    /// Set once on shutdown; long-lived loops leave when it changes.
+    /// Set first on a stop: this process is not ready any more, and no timed work begins.
     pub stop: watch::Receiver<bool>,
+    /// Set once nobody is sent here any more: open connections end.
+    pub closing: watch::Receiver<bool>,
+    /// A permit for each piece of work that the end of the process waits for; see `hold`.
+    pub busy: Arc<Semaphore>,
+    /// Runs that store at once. Each keeps a Postgres connection until it is done, and requests need
+    /// the rest of the pool.
+    pub storing: Semaphore,
+    /// The other copies are still to be told of something (`news::tell`).
+    pub untold: AtomicBool,
     pub triggers: Arc<triggers::Registry>,
     pub hub: live::Hub,
     pub keys: ingest::Keys,
@@ -69,6 +79,22 @@ fn pages_only(origin: &str) -> CorsLayer {
         .max_age(std::time::Duration::from_secs(7200))
 }
 
+impl AppState {
+    /// The process does not end before this is dropped, if that is soon.
+    pub fn hold(&self) -> Option<OwnedSemaphorePermit> {
+        self.busy.clone().try_acquire_owned().ok()
+    }
+
+    /// Work nobody waits for but the end of the process.
+    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let hold = self.hold();
+        tokio::spawn(async move {
+            work.await;
+            drop(hold);
+        });
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     let cors = pages_only(&state.cfg.origin);
     let api = Router::new()
@@ -87,33 +113,49 @@ pub fn router(state: AppState) -> Router {
         .merge(notifications::routes());
     Router::new()
         .nest("/api", api)
+        .route("/healthz", get(async || "ok"))
+        .route("/readyz", get(ready))
         .fallback(async || ApiError::not_found("route"))
         .layer(CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(SizeAbove::new(1024)))
-        .layer(middleware::from_fn(no_store))
+        .layer(middleware::from_fn_with_state(state.clone(), every_response))
         .layer(cors)
         .with_state(state)
 }
 
-/// Keep account data and credentials out of browser and proxy caches.
-async fn no_store(req: Request<axum::body::Body>, next: Next) -> Response {
+/// Keep account data and credentials out of browser and proxy caches. On a stop, whoever asks here
+/// goes elsewhere with the next request, before this connection is closed under it.
+async fn every_response(State(state): State<AppState>, req: Request<axum::body::Body>, next: Next) -> Response {
     let mut response = next.run(req).await;
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if *state.stop.borrow() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
     response
+}
+
+/// Whether requests should be sent here: without Postgres and Redis nothing can be taken in. ClickHouse
+/// or Silicon Accounts being away is no reason to send everybody away from every copy.
+async fn ready(State(state): State<AppState>) -> Response {
+    answers(&state, false).await
 }
 
 /// Readiness checks the stores used by real requests. Failures reveal no connection details,
 /// and a stuck dependency cannot keep a proxy's health probe waiting indefinitely. Not ready is
 /// not down: while ClickHouse is away, records are still taken in and wait in Redis.
 async fn health(State(state): State<AppState>) -> Response {
+    answers(&state, true).await
+}
+
+async fn answers(state: &AppState, clickhouse: bool) -> Response {
     let check = async {
         let mut redis = state.store.redis.clone();
         let ping = redis::cmd("PING");
         let (pg, redis, ch) = tokio::join!(
             sqlx::query("SELECT 1").execute(&state.store.pg),
             ping.query_async::<String>(&mut redis),
-            state.store.ch.query_admin("SELECT 1 FORMAT JSONEachRow", &[]),
+            async { !clickhouse || state.store.ch.query_admin("SELECT 1 FORMAT JSONEachRow", &[]).await.is_ok() },
         );
-        pg.is_ok() && redis.is_ok() && ch.is_ok()
+        pg.is_ok() && redis.is_ok() && ch
     };
     let ready =
         !*state.stop.borrow() && tokio::time::timeout(std::time::Duration::from_secs(3), check).await.unwrap_or(false);
