@@ -1,0 +1,43 @@
+# What the server needs to run as a pod: README.md beside pods/ says more.
+name: spacestation
+group: core
+host: backend.spacestation.teamofsilicons.com
+serve: ["/server", "serve"]
+migrate: ["/server", "migrate"]
+port: 8080
+needs:
+  postgres: true
+  files: []
+  valkey: false
+  other:
+    # Not a cache. A record is answered once it is in here, and stays until ClickHouse has it: this
+    # Redis must keep its data on disk (appendonly yes, appendfsync everysec) and must never evict
+    # (maxmemory-policy noeviction). One of its own, not shared. Valkey 8 works too.
+    - redis
+    # Where the records are, version 25.8 or later. The user in CLICKHOUSE_URL creates tables and one more user.
+    - clickhouse
+env:
+  SILICON_SPACESTATION_URL: Where people open the pages, https://spacestation.teamofsilicons.com
+  SILICON_SPACESTATION_BACKEND_URL: Where browsers and Accounts reach this server, https://backend.spacestation.teamofsilicons.com
+  SILICON_ACCOUNTS_BACKEND_URL: Where Accounts answers, https://backend.accounts.teamofsilicons.com
+  SILICON_ACCOUNTS_APP_ID: Our name at Accounts, spacestation
+  DATABASE_CONNECTIONS: The most connections of one copy to PostgreSQL, 5 when it is not set
+  RUST_LOG: How much is logged, info when it is not set
+secrets:
+  - DATABASE_URL
+  - REDIS_URL
+  - CLICKHOUSE_URL
+  - CLICKHOUSE_QUERY_PASSWORD
+  - SS_KEY                                    # seals what is stored in PostgreSQL: a new one signs everybody out and loses webhook secrets
+  - SILICON_ACCOUNTS_APP_SECRET
+  - SILICON_ACCOUNTS_WEBHOOK_SECRET
+  - SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS  # only while the one above is being replaced
+optional: [DATABASE_CONNECTIONS, RUST_LOG, SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS]
+calls: [accounts]
+size: { cpu: 100m, memory: 128Mi, memory_limit: 256Mi }
+max_request_mb: 8            # a batch of records
+max_request_seconds: 60      # a long query
+scale: { min: 1, max: 6, cpu_percent: 70 }
+live_connections: true
+jobs: []                     # flushing and notifications are timed by the server, in one copy at a time
+data_today: postgres on the server   # Redis too; ClickHouse has a server of its own

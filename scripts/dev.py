@@ -78,7 +78,7 @@ def stop():
                 raise RuntimeError(f"PID {pid} was reused; refusing to stop {name}")
             os.killpg(pid, signal.SIGTERM)
             print(f"Stopped {name}")
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 30
     while any(listening(PORTS[name]) for name in processes):
         if time.monotonic() >= deadline:
             raise RuntimeError("Services are still shutting down; wait and check status before restarting.")
@@ -141,6 +141,7 @@ def start(skip_build):
         return process
 
     try:
+        subprocess.run([TARGET / "debug/space-station-backend", "migrate"], cwd=ROOT, env=env, check=True)
         backend = spawn("backend", [str(TARGET / "debug/space-station-backend")])
         wait_http("http://localhost:8080/api/health", backend)
         web = spawn("web", ["npm", "run", "dev", "--", "--hostname", "localhost"], ROOT / "apps/web")

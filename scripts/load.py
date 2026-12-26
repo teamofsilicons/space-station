@@ -92,6 +92,7 @@ def backend(d, binary):
            "SILICON_ACCOUNTS_APP_SECRET": "load-only", "SILICON_ACCOUNTS_WEBHOOK_SECRET": "load-only-" * 4,
            "TOKIO_WORKER_THREADS": "2"}
     with (d / "backend.log").open("a") as log:
+        subprocess.run([binary, "migrate"], cwd=d, env=env, stdout=log, stderr=log, check=True)
         p = subprocess.Popen([binary], cwd=d, env=env, stdout=log, stderr=log, start_new_session=True)
     (d / "backend.pid").write_text(str(p.pid))
     wait(lambda: ok(f"http://127.0.0.1:{API}/api/health") or p.poll() is not None, "the backend")
