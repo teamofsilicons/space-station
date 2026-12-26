@@ -190,7 +190,7 @@ function FirstSteps({ table }: { table?: string }) {
         <p>You get one line to paste. Any JSON object is a record, and it shows up here within a second.</p>
         {table && (
           <ButtonLink as={Link} href={`${ws.tabs.home}/tables/${table}`}>
-            Send one to {table} <Icon name="forward" />
+            {`Send one to ${table}`} <Icon name="forward" />
           </ButtonLink>
         )}
       </li>
