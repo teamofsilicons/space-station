@@ -366,9 +366,7 @@ async fn prepare(store: &Store, term: Uuid, bite: usize) -> Result<Option<Flush>
         let (from, first) = store.watermarks.reserve(org, table, count).await?;
         marks.push(Flushed { org: org.into(), table: table.into(), from, to: first + count - 1 });
     }
-    // The one clock that all copies read; when a record came in is compared with times others wrote.
-    let (seconds, micros): (i64, i64) = redis::cmd("TIME").query_async(&mut store.redis.clone()).await?;
-    let now = seconds * 1000 + micros / 1000;
+    let now = store.now_ms().await?;
     let pending = Pending { flush_id: Uuid::new_v4().to_string(), n: elements.len(), now, marks };
     let mut flush = build(pending, &elements, rows)?;
     flush.drained = all.then_some(began);

@@ -47,6 +47,15 @@ impl Store {
     }
 }
 
+impl Store {
+    /// The time of the one clock that every copy reads, Redis'. For times that are compared with what
+    /// another copy wrote.
+    pub async fn now_ms(&self) -> redis::RedisResult<i64> {
+        let (seconds, micros): (i64, i64) = redis::cmd("TIME").query_async(&mut self.redis.clone()).await?;
+        Ok(seconds * 1000 + micros / 1000)
+    }
+}
+
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 
 async fn postgres(cfg: &Config) -> PgPool {

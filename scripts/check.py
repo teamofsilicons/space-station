@@ -4,7 +4,7 @@
     python3 scripts/check.py                    # builds this checkout
     python3 scripts/check.py --binary PATH      # or checks a server you have
 
-Starts the private stack of scripts/load.py, runs every check and prints a table. About four minutes.
+Starts the private stack of scripts/load.py, runs every check and prints a table. About five minutes.
 """
 import argparse, concurrent.futures, http.server, json, os, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 
@@ -34,9 +34,9 @@ def ingest(*entries):
     return call("POST", "/ingest", {"batch_id": str(uuid.uuid4()), "records": entries})
 
 
-def notification(app, table, sql, where=None, recipients=(), schedule=None):
+def notification(app, table, sql, where=None, recipients=(), schedule=None, delay="1ms"):
     triggers = [{"table": table, **({"where": where} if where else {})}, *([{"schedule": schedule}] if schedule else [])]
-    definition = {"name": "check", "triggers": triggers, "sql": sql, "delay": "1ms", "cooldown": "1ms"}
+    definition = {"name": "check", "triggers": triggers, "sql": sql, "delay": delay, "cooldown": "1ms"}
     code, made = call("POST", "/notifications", {"def": definition, "recipients": list(recipients)}, app)
     assert code == 201, made
     return made["id"]
@@ -65,6 +65,10 @@ def redis(*args):
 
 def postgres(sql):
     return subprocess.run([load.PGBIN / "psql", "-tA", load.DB, "-c", sql], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def clickhouse(sql):
+    urllib.request.urlopen(f"http://127.0.0.1:{load.CH}/?user=dev&password=dev&database=space_station", sql.encode()).read()
 
 
 SIMPLE = "SELECT toString(record.n) AS dedup_key, 'x' AS text, map('n', toString(record.n)) AS metadata FROM events"
@@ -124,7 +128,16 @@ def backlog():
     until(lambda: any(e["dedup_key"] == "99" for e in events(app, id)), 10)
     seen = sorted(int(e["dedup_key"]) for e in events(app, id))
     told = errors(app, id)
-    return seen == [n for n in range(25) if n != 12] + [99] and len(told) == 1, f"{len(seen)} of 25 events, {len(told)} dev errors for the one no answer can hold"
+    # The same when ClickHouse is well into its answer before that is too much, as it is with big records.
+    id = notification(app, "metrics", "SELECT toString(record.n) AS dedup_key, record.pad::String AS text, map('a', 'b') AS metadata FROM metrics", delay="6s")
+    for part in range(3):
+        ingest(*[entry(app["keys"][4], {"n": 30 * part + n, "pad": "x" * 250_000}) for n in range(30)])
+    big = lambda: int(postgres(f"SELECT count(*) FROM notification_events WHERE notification = '{id}'"))
+    until(lambda: big() >= 90, 40)
+    code, answer = call("POST", "/query", {"sql": "SELECT record.pad AS pad FROM metrics"}, app)
+    why = answer["error"]["message"] if code == 400 else ""
+    good = seen == [n for n in range(25) if n != 12] + [99] and len(told) == 1 and big() == 90 and "TOO_MANY_ROWS_OR_BYTES" in why
+    return good, f"{len(seen)} of 25 events, {len(told)} dev errors for the one no answer can hold; {big()} of 90 big ones; as a query {code} {why[:90]}"
 
 
 def stored():
@@ -178,6 +191,35 @@ def loading():
     ingest(entry(app["keys"][0], {"n": 1}))
     took = until(lambda: events(app, id), 20)
     return took is not None, f"the first event {took and round(took, 1)} s after they could be"
+
+
+def deleted():
+    """A deleted table pauses the notifications that read it and takes its records along, not those of a new one."""
+    app = APPS[3]
+    make = lambda id: call("POST", "/tables", {"id": id}, app)[1]["key"]
+    rows = lambda id: [int(r["n"]) for r in call("POST", "/query", {"sql": f"SELECT record.n::Int64 AS n FROM {id} ORDER BY n"}, app)[1].get("rows") or []]
+    deletes = lambda mode: clickhouse(f"ALTER TABLE records MODIFY SETTING lightweight_mutation_projection_mode = '{mode}'")
+    for id in ("lost", "gone"):
+        ingest(entry(make(id), {"n": 1}))
+        until(lambda: rows(id), 8)
+    # Only the row goes, as when the server stops right after that: the next table with the id cleans up.
+    postgres(f"DELETE FROM tables WHERE org = '{app['org']}' AND id = 'lost'")
+    ingest(entry(make("lost"), {"n": 2}))
+    until(lambda: rows("lost") == [2], 20)
+    ids = [notification(app, "gone", SIMPLE), notification(app, "events", SIMPLE.replace("events", "gone")), notification(app, "events", SIMPLE)]
+    # ClickHouse refuses to delete until the new table has a record of its own.
+    deletes("throw")
+    assert call("DELETE", "/tables/gone", app=app)[0] == 204
+    seen = [(call("GET", f"/notifications/{id}", app=app)[1]["enabled"], errors(app, id)) for id in ids]
+    ingest(entry(make("gone"), {"n": 2}))
+    until(lambda: len(rows("gone")) == 2, 8)
+    both = rows("gone")
+    deletes("rebuild")
+    until(lambda: rows("gone") == [2], 80)
+    time.sleep(5)  # for the other one of the two that try again
+    lost, left, told, why = rows("lost"), rows("gone"), errors(app, "gone"), ["paused: table gone was deleted"]
+    good = seen == [(False, why), (False, why), (True, [])] and both == [1, 2] and lost == left == [2] and len(told) == 1
+    return good, f"on, and why not: {seen}; records {both}, then {left}; {len(told)} dev errors for the delete; {lost} after one that never ran"
 
 
 class Receiver(http.server.BaseHTTPRequestHandler):
@@ -256,9 +298,9 @@ def main():
     for app in APPS:
         app["token"] = "spacewindow-" + uuid.uuid4().hex
         postgres(f"UPDATE access_tokens SET token_hash = encode(sha256('{app['token']}'), 'hex') WHERE org = '{app['org']}'")
-    # Only the first few leave each other alone: the others reload the notifications, restart the server
+    # Only the first two leave each other alone: the others reload the notifications, restart the server
     # or fill a store.
-    groups = [triggers, half, backlog], [probe], [stored], [loading], [keys], [refused], [memory], [webhooks]
+    groups = [triggers, half], [backlog], [probe], [stored], [loading], [deleted], [keys], [refused], [memory], [webhooks]
     results = {}
     def one(check):
         try:

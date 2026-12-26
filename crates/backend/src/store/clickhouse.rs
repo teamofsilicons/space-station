@@ -136,7 +136,11 @@ impl Clickhouse {
         let mut url = admin.clone();
         url.set_path("/");
         url.set_query(None);
-        url.query_pairs_mut().append_pair("database", &database);
+        // An answer starts only when it is whole, so a limit met half way is an error status with
+        // ClickHouse's words, not a good one with a broken body. It keeps 1 MB in memory and what is
+        // more in a file; neither is a setting, so `ss_query` may ask for them.
+        let whole = [("wait_end_of_query", "1"), ("buffer_size", "1048576")];
+        url.query_pairs_mut().append_pair("database", &database).extend_pairs(whole);
         let bad = |_| ChError::Transport("the ClickHouse URL cannot carry credentials".into());
         url.set_username("").map_err(bad)?;
         url.set_password(None).map_err(bad)?;

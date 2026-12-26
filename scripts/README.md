@@ -7,7 +7,7 @@ What developers run by hand and GitHub's workflows run for them. Nothing here ru
 | Script | What it does |
 |---|---|
 | `dev.py start`, `stop`, `status` | Runs everything on this machine: databases in Docker, backend on 8080, website on 3000 |
-| `check.py` | Ten checks of what the server keeps doing when an account, a webhook or a store misbehaves |
+| `check.py` | Eleven checks of what the server keeps doing when an account, a webhook or a store misbehaves |
 | `load.py up`, `run`, `restart`, `down` | A private stack with production's limits, ten seeded accounts, and a load test |
 | `build-cli-release.sh` | Builds the CLI for all six systems on a Mac, then packages it |
 | `package-cli-release.py` | Packs six finished builds for the website and Silicon Apps and writes the checksums |

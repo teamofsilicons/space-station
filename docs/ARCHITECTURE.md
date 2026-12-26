@@ -243,7 +243,10 @@ and only those, run as the admin with the account as a bound parameter.
 
 At most four user queries run at once and two per account, so inserts and merges always have room;
 one that waits 8 s for its turn is refused with `503 busy`. The backend sends `SQL_org=<account storage namespace>` as a URL parameter on every `ss_query` request and no other
-settings; it appends ` FORMAT JSONEachRow`. The rewrite is the mirage; the row policy is the
+settings; it appends ` FORMAT JSONEachRow`. Every request also carries `wait_end_of_query=1` and
+`buffer_size=1048576`, which are parameters of ClickHouse's HTTP interface and not settings, so they are
+open to `ss_query`: an answer starts only when it is whole, kept in memory up to 1 MB and in a temporary
+file beyond that. A limit met half way is thus an error status with ClickHouse's reason. The rewrite is the mirage; the row policy is the
 boundary. ClickHouse is spoken to over HTTP with `reqwest`. JSON paths come back as `Dynamic`;
 docs tell users to cast (`record.price::Float64 > 5`), that 64-bit integers inside `record`
 arrive as JSON numbers (send large ids as strings), and that key order is not preserved.
@@ -498,6 +501,15 @@ Engine (runs under the engine lease):
   recipient that no longer exists; `DELETE /silicon-webhook` removes the caller's
   delivery webhook the same way (a notification that still names `@si:bot` then records a
   `dev_errors` row at delivery, exactly as if none had ever been set).
+- `DELETE /tables/{id}` **pauses every notification that reads the table**, in a trigger, its `where` or
+  its `sql`, in the same transaction, with a `dev_errors` row saying why. The table's records follow in
+  the background: those registered before the moment of the delete, tried every minute until it works,
+  with a `dev_errors` row for the first failure. A restart ends the tries, so `POST /tables` does the
+  same for what was registered before it, with a line in the log only. The moment is fixed once per
+  request and `registered_ts_ms` comes from the same clock, so neither touches a record of a newer table
+  with the same id. Not covered: a record still in `staging` when its table is deleted gets its time only
+  when it lands, so if the id is taken again before that, it stays in the new table; and so does what is
+  left when a restart ends the tries of `POST /tables`.
 - `POST …/notifications/{id}/test` runs the sql now over `(cursors, watermark]` without advancing
   and returns `{rows, error?, last_trigger_at | null}`.
 
