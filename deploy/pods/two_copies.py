@@ -330,7 +330,7 @@ class Stream:
 
 def counted(copy, stream):
     """Every record that was answered is in ClickHouse, and none twice."""
-    count = "SELECT toFloat64(count()) AS n, toFloat64(uniqExact(metadata.record_id::String)) AS ids FROM stream"
+    count = "SELECT toFloat64(count()) AS n, toFloat64(uniqExact(record_id)) AS ids FROM stream"
     SENT.extend(stream.sent)
     assert len(stream.sent) > 200, f"only {len(stream.sent)} records went out"
     until(lambda: rows(copy, count)[0]["n"] >= len(SENT), "all records are stored", 60)
