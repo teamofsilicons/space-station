@@ -165,6 +165,21 @@ def probe():
     return before == 0 and took is not None, f"{before} events before the reload, {len(events(app, id))} after it"
 
 
+def loading():
+    """Notifications that could not be loaded are loaded once they can be."""
+    app = APPS[2]
+    id = notification(app, "events", SIMPLE)
+    postgres("ALTER TABLE notification_versions RENAME TO away")
+    # Another server has the lease for a moment, so this one loads the notifications anew.
+    redis("SET", "lease:engine", "another", "PX", 4000)
+    until(lambda: redis("GET", "lease:engine") not in ("", "another"), 15)
+    time.sleep(1)
+    postgres("ALTER TABLE away RENAME TO notification_versions")
+    ingest(entry(app["keys"][0], {"n": 1}))
+    took = until(lambda: events(app, id), 20)
+    return took is not None, f"the first event {took and round(took, 1)} s after they could be"
+
+
 class Receiver(http.server.BaseHTTPRequestHandler):
     status, got = 500, []
 
@@ -243,7 +258,7 @@ def main():
         postgres(f"UPDATE access_tokens SET token_hash = encode(sha256('{app['token']}'), 'hex') WHERE org = '{app['org']}'")
     # Only the first few leave each other alone: the others reload the notifications, restart the server
     # or fill a store.
-    groups = [triggers, half, backlog], [probe], [stored], [keys], [refused], [memory], [webhooks]
+    groups = [triggers, half, backlog], [probe], [stored], [loading], [keys], [refused], [memory], [webhooks]
     results = {}
     def one(check):
         try:
