@@ -33,6 +33,9 @@ const ONE_ANSWER: &str = "TOO_MANY_ROWS_OR_BYTES";
 const IDLE: Duration = Duration::from_secs(3600);
 /// How long after a run that a store failed the same run is made again.
 const AGAIN: Duration = Duration::from_secs(60);
+/// How much the frames of one message to the other copies weigh together, unless it is a single one.
+const NEWS_MAX: usize = 1 << 20;
+
 pub fn changed() {
     CHANGED.notify_one();
 }
@@ -276,9 +279,16 @@ async fn run(state: &AppState, job: &mut Job, whole: bool) -> Result<bool, ApiEr
     if !frames.is_empty() {
         deliver::waiting();
     }
-    for frames in frames.chunks(100) {
-        let (org, recipients) = (job.org.clone(), job.recipients.clone());
-        news::tell(state, vec![News::Fired { org, recipients, frames: frames.to_vec() }]).await;
+    let mut frames = frames.into_iter().peekable();
+    while frames.peek().is_some() {
+        let mut size = 0;
+        let some = std::iter::from_fn(|| {
+            let frame = frames.next_if(|frame| size == 0 || size + frame.len() <= NEWS_MAX)?;
+            size += frame.len();
+            Some(frame)
+        });
+        let (org, recipients, frames) = (job.org.clone(), job.recipients.clone(), some.collect());
+        news::tell(state, vec![News::Fired { org, recipients, frames }]).await;
     }
     for (message, detail) in bad {
         report(state, job, &message, detail).await;
@@ -308,7 +318,7 @@ async fn store(
     job: &mut Job,
     rows: &[Value],
     cursors: &BTreeMap<String, u64>,
-) -> sqlx::Result<Option<Vec<Value>>> {
+) -> sqlx::Result<Option<Vec<String>>> {
     let insert = "WITH event AS (INSERT INTO notification_events (notification, org, dedup_key, text, metadata) \
                   SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS (SELECT 1 FROM notification_events \
                   WHERE notification = $1 AND dedup_key = $3 AND created_at > now() - $6::interval) \
@@ -339,9 +349,10 @@ async fn store(
             .fetch_optional(&mut *tx)
             .await?;
         let Some((event_id, fired_at)) = event else { continue };
-        frames.push(json!({"type": "notification", "event_id": event_id, "notification": job.id,
+        let frame = json!({"type": "notification", "event_id": event_id, "notification": job.id,
                            "name": job.def.name, "dedup_key": dedup_key, "text": text, "metadata": metadata,
-                           "fired_at": fired_at}));
+                           "fired_at": fired_at});
+        frames.push(frame.to_string());
     }
     tx.commit().await?;
     job.row = row;

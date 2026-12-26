@@ -54,11 +54,11 @@ struct Socket {
 
 impl Hub {
     /// `frames` to every socket in `org` whose actor the recipients name.
-    pub fn notify(&self, org: &str, recipients: &[String], frames: &[Value]) {
+    pub fn notify(&self, org: &str, recipients: &[String], frames: &[String]) {
         for socket in lock(&self.sockets).get(org).into_iter().flat_map(HashMap::values) {
             if access::matches(&socket.identity, recipients) {
                 for frame in frames {
-                    let _ = socket.tx.send(frame.to_string());
+                    let _ = socket.tx.send(frame.clone());
                 }
             }
         }

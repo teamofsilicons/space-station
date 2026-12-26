@@ -8,7 +8,6 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
@@ -30,7 +29,7 @@ pub enum News {
     Fired {
         org: String,
         recipients: Vec<String>,
-        frames: Vec<Value>,
+        frames: Vec<String>,
     },
     /// A notification, or who it goes to, changed.
     Notifications,
