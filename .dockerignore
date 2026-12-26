@@ -1,0 +1,9 @@
+# Only what the server is compiled from goes in. Everything else, private files above all, stays out.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+**/target
+**/.env*
+**/.local
+**/.DS_Store

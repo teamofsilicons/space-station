@@ -11,6 +11,7 @@ const { clip, cleanUrl, mask, routeOf, toJson, uuid } = await import('./src/util
 const { evict, isStale } = await import('./src/store.js');
 const { backoff, toBatch } = await import('./src/send.js');
 const { readCampaign } = await import('./src/context.js');
+const { backendUrl } = await import('./src/endpoints.js');
 const { channelOf, collect, readAgent, toNodeHandler, truncateIp } = await import('./src/server.js');
 
 const id = () => uuid();
@@ -304,4 +305,13 @@ test('addresses, agents and channels are read right', () => {
   const channel = (referrer, campaign) => channelOf({ session: { ...session, referrer }, campaign });
   assert.deepEqual([channel(), channel('www.google.com'), channel('chatgpt.com'), channel('mail.google.com'), channel('t.co'), channel('blog.example')], ['direct', 'search', 'ai', 'email', 'social', 'referral']);
   assert.deepEqual([channel('www.google.com', { gclid: 'x', at: 1000 }), channel(undefined, { source: 'n', medium: 'email', at: 1000 }), channel(undefined, { gclid: 'x', at: -9000 })], ['paid', 'email', 'direct']);
+});
+
+test('the address: the option, then the variable, then the hosted one', () => {
+  const env = { SILICON_SPACESTATION_BACKEND_URL: 'https://station.test/' };
+  assert.equal(backendUrl('http://localhost:8080/', env), 'http://localhost:8080');
+  assert.equal(backendUrl(undefined, env), 'https://station.test');
+  assert.equal(backendUrl(undefined, {}), 'https://backend.spacestation.teamofsilicons.com');
+  assert.throws(() => backendUrl(undefined, { SPACE_STATION_URL: 'https://station.test' }), /now called SILICON_SPACESTATION_BACKEND_URL/);
+  for (const bad of ['http://station.test', 'http://localhost.station.test', 'http://localhost@station.test', 'ftp://localhost', 'station.test']) assert.throws(() => backendUrl(bad, {}), bad);
 });

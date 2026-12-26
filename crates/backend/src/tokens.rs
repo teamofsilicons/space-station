@@ -19,6 +19,7 @@ use crate::cache::Answer;
 use crate::crypto;
 use crate::http::auth::{Auth, Principal};
 use crate::http::{ApiError, AppState, Json, Path};
+use crate::news::{self, News};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -73,7 +74,7 @@ async fn mint(state: &AppState, me: &Identity) -> Result<String, ApiError> {
     .bind(&principal_id)
     .execute(&state.store.pg)
     .await?;
-    state.accounts.forget(me.uuid);
+    news::tell(state, vec![News::Account(me.uuid)]).await;
     Ok(token)
 }
 
@@ -104,9 +105,9 @@ async fn mint_if_absent(state: &AppState, me: &Identity) -> Result<String, ApiEr
     }
 }
 
-/// How long a resolved token or key is reused. Rotating, deleting or deactivating one here drops it
-/// at once; this bounds only what the other backend changes during the seconds a deploy hands over,
-/// while any number of viewers sharing a token cost one lookup per interval.
+/// How long a resolved token or key is reused. Rotating, deleting or deactivating one drops it at
+/// once, in every copy; this bounds only what was missed, while any number of viewers sharing a token
+/// cost one lookup per interval.
 const TRUST: Duration = Duration::from_secs(10);
 
 /// Whoever a `spacewindow-` or `apikey-` bearer speaks for.
@@ -203,6 +204,7 @@ async fn delete_key(State(state): State<AppState>, auth: Auth, Path(id): Path<Uu
         .bind(id)
         .fetch_optional(&state.store.pg)
         .await?;
-    state.accounts.tokens.forget(&hash.ok_or_else(|| ApiError::not_found("api key"))?);
+    let hash = hash.ok_or_else(|| ApiError::not_found("api key"))?;
+    news::tell(&state, vec![News::Token(hash)]).await;
     Ok(StatusCode::NO_CONTENT)
 }

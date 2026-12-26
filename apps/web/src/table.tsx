@@ -9,10 +9,12 @@ import { Input } from "@teamofsilicons/silicon-ui/input";
 import { Switch } from "@teamofsilicons/silicon-ui/switch";
 import type { Table } from "../lib/api";
 import { recordsBefore, type TableRecord } from "../lib/table-records";
-import { useApi } from "./data";
+import { GAP, useApi } from "./data";
 import { Icon } from "./icons";
+import { connected, watch } from "./listen";
 import { PeriodPicker, Throughput, useActivity } from "./overview";
 import { Sources } from "./sources";
+import { onScreen, useStore } from "./store";
 import { useTab, useTitle } from "./tab";
 import { Ago, count, duration, ErrorText, later, Loading, Page, plural, rate, Segmented } from "./ui";
 
@@ -25,7 +27,7 @@ export function TableView() {
   const id = route.id;
   useTitle(id);
   const tables = useApi<Table[]>("/tables?retired=all", 15_000);
-  const { data: activity, held, of, period } = useActivity();
+  const { data: activity, held, of, period } = useActivity([id]);
   const table = tables.data?.find((t) => t.id === id);
   if (!tables.data) return <div className="page-body"><Loading error={tables.error} lines={8} /></div>;
   if (!table) return <Page title={id} about="This table does not exist, or this account cannot read it." className="narrow">{null}</Page>;
@@ -68,6 +70,7 @@ function Records({ table, visible, perSecond, period }: { table: Table; visible:
   const total = useRef(table.records);
   total.current = table.records;
   const run = useRef(0);
+  const answered = useRef(0);
 
   /** Reads page `index`, below the last record of the one before. A newer read makes this one void. */
   const read = useCallback(
@@ -85,19 +88,26 @@ function Records({ table, visible, perSecond, period }: { table: Table; visible:
       } catch (e) {
         if (n === run.current) setError((e as Error).message);
       } finally {
+        answered.current = Date.now();
         if (n === run.current) setBusy(false);
       }
     },
     [table.id, size, where],
   );
   useEffect(() => void read(0), [read]);
-  // Following reads the newest page again two seconds after the last answer, unless a record is being read.
-  const pause = !following || !visible || !!open || page > 0;
+  // Following reads the newest page again when records landed, but not all the time and not while a record is
+  // being read. While the backend cannot say that some did, it just reads.
+  const seeing = useStore(onScreen);
+  const pause = !following || !visible || !seeing || !!open || page > 0;
+  const told = useStore(connected);
+  const [landed, setLanded] = useState(false);
+  useEffect(() => (pause ? undefined : watch(table.id, () => setLanded(true))), [pause, table.id]);
   useEffect(() => {
-    if (pause || busy) return;
-    const timer = setTimeout(() => document.hidden || read(0), error ? 10_000 : 2000);
+    if (pause || busy || (told && !landed && !error)) return;
+    const next = () => (setLanded(false), read(0));
+    const timer = setTimeout(next, answered.current + (error ? 10_000 : GAP) - Date.now());
     return () => clearTimeout(timer);
-  }, [pause, busy, pages, error, read]);
+  }, [pause, busy, pages, error, read, told, landed]);
 
   const rows = pages[page];
   // The list of tables is polled more slowly than records arrive, so what is already shown is not counted as new.

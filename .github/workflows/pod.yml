@@ -1,0 +1,32 @@
+name: pod
+
+# The server as a pod: it compiles, its own tests pass, and two copies of the image work as one.
+# Everything else is tested by test.yml, once the draft is ready.
+on:
+  push:
+    branches: [next/pods]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pod
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  pod:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo test -p space-station-backend --locked
+      - run: deploy/pods/two-copies.sh

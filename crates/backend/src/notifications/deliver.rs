@@ -70,8 +70,9 @@ pub async fn run(state: AppState) {
                 continue;
             }
             lock(&served).push(webhook);
-            let (state, served) = (state.clone(), served.clone());
-            tokio::spawn(async move {
+            let (worker, served) = (state.clone(), served.clone());
+            state.spawn(async move {
+                let state = worker;
                 while !*state.stop.borrow() && serve(&state, webhook).await {}
                 lock(&served).retain(|id| *id != webhook);
                 waiting();

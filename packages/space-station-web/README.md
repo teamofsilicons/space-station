@@ -76,7 +76,7 @@ says who and where, `store.js` keeps it in IndexedDB, and `send.js` posts it to 
 back. The browser deletes an event only then. `script.js` is the version for a `<script>` tag, and `util.js` decides
 which text and addresses may leave the page.
 
-The server address is `DEFAULT_URL` in `src/server.js`; `SPACE_STATION_URL` or the `url` option replaces it. The browser
+The server address is in `src/endpoints.js`; `SILICON_SPACESTATION_BACKEND_URL` or the `url` option replaces it. The browser
 never calls Space Station itself.
 
 Things that surprise people:

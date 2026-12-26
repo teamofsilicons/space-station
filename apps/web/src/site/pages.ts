@@ -1,7 +1,7 @@
 // Who the public site speaks to, where everything lives, and the metadata every page shares.
 import type { Metadata } from "next";
 
-export const ORIGIN = "https://spacestation.teamofsilicons.com";
+export { SITE as ORIGIN } from "../../lib/endpoints";
 export const GITHUB = "https://github.com/teamofsilicons/space-station";
 /** The workspace: it signs a visitor in when there is no session. */
 export const OPEN = "/open";

@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::accounts::{Identity, Kind};
 use crate::http::auth::Auth;
 use crate::http::{ApiError, AppState, Json, Path};
+use crate::news::{self, News};
 use crate::{crypto, notifications};
 
 pub fn routes() -> Router<AppState> {
@@ -83,7 +84,7 @@ async fn remove(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>)
     let pruned = notifications::forget_recipient(&mut tx, auth.org(), &format!("webhook:{id}")).await?;
     tx.commit().await?;
     if pruned > 0 {
-        notifications::engine::changed();
+        news::tell(&state, vec![News::Notifications]).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

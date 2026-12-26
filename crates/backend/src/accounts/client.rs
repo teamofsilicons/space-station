@@ -10,13 +10,18 @@ use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::Value;
+use space_station_shared::endpoints::{self, ACCOUNTS_BACKEND, ACCOUNTS_PAGES};
+use space_station_shared::secrets::sha256_hex;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
+use url::Url;
 use uuid::Uuid;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Requests in flight at once: every browser reconnecting after a deploy must not become a flood.
 const IN_FLIGHT: usize = 64;
+/// How long the address of the sign-in page is believed.
+const SIGN_IN_PAGE_FOR: Duration = Duration::from_secs(3600);
 
 pub struct Client {
     http: reqwest::Client,
@@ -24,6 +29,8 @@ pub struct Client {
     app: String,
     secret: String,
     turns: Semaphore,
+    sign_in_page: Mutex<Option<(Instant, Url)>>,
+    /// Which Accounts and app a session belongs to: a token is never sent to another one.
     pub world: String,
     /// What live credentials resolved to, keyed by their hash.
     pub sessions: Cache<Session>,
@@ -79,6 +86,13 @@ impl From<AccountsError> for ApiError {
         }
     }
 }
+/// Who issues the tokens, and to whom. The hosted Accounts goes by the address of its pages, its issuer,
+/// wherever its backend answers; any other one by its only address.
+fn world(accounts: &str, app: &str) -> String {
+    let issuer = if accounts == ACCOUNTS_BACKEND.default { ACCOUNTS_PAGES.default } else { accounts };
+    sha256_hex(&format!("{issuer}:{app}"))
+}
+
 impl Client {
     pub async fn connect(cfg: &Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         Ok(Self {
@@ -87,11 +101,12 @@ impl Client {
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("space-station")
                 .build()?,
-            url: cfg.accounts_url.clone(),
+            url: cfg.accounts_backend_url.clone(),
             app: cfg.accounts_app_id.clone(),
             secret: cfg.accounts_app_secret.clone(),
             turns: Semaphore::new(IN_FLIGHT),
-            world: space_station_shared::secrets::sha256_hex(&format!("{}:{}", cfg.accounts_url, cfg.accounts_app_id)),
+            sign_in_page: Mutex::default(),
+            world: world(&cfg.accounts_backend_url, &cfg.accounts_app_id),
             sessions: Cache::default(),
             tokens: Cache::default(),
         })
@@ -101,6 +116,33 @@ impl Client {
     pub fn forget(&self, owner: Uuid) {
         self.sessions.forget_if(|session| session.identity.uuid == owner);
         self.tokens.forget_if(|principal| principal.owner() == owner);
+    }
+    /// Where people sign in, as this Accounts says itself. While it cannot be asked, its last answer stands.
+    pub async fn sign_in_page(&self) -> Result<Url, AccountsError> {
+        let mut known = self.sign_in_page.lock().await;
+        if let Some((asked, page)) = &*known
+            && asked.elapsed() < SIGN_IN_PAGE_FOR
+        {
+            return Ok(page.clone());
+        }
+        let ask = async || {
+            let request = self.http.get(format!("{}/.well-known/openid-configuration", self.url));
+            let about: Value = request.send().await?.error_for_status()?.json().await?;
+            let page = Url::parse(about["authorization_endpoint"].as_str().unwrap_or_default())?;
+            endpoints::checked(&page.origin().ascii_serialization())?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(page)
+        };
+        match (ask().await, &*known) {
+            (Ok(page), _) => {
+                *known = Some((Instant::now(), page.clone()));
+                Ok(page)
+            }
+            (Err(_), Some((_, page))) => Ok(page.clone()),
+            (Err(e), None) => {
+                tracing::warn!("where to sign in could not be read from Silicon Accounts: {e}");
+                Err(AccountsError::Unavailable("Silicon Accounts could not be reached; retry shortly".into()))
+            }
+        }
     }
     async fn request(&self, path: &str, form: &[(&str, &str)], key: Option<&str>) -> Result<Value, AccountsError> {
         let unavailable = |why: &str| AccountsError::Unavailable(format!("Silicon Accounts {why}; retry shortly"));
@@ -223,5 +265,24 @@ impl Client {
     }
     pub async fn revoke(&self, token: &str) -> Result<(), AccountsError> {
         self.request("/v1/oauth/revoke", &[("token", token)], None).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_belongs_to_an_accounts_and_not_to_where_it_answers() {
+        // What production has stored since before its backend had an address of its own.
+        let hosted = "34ca595ffc3685e89a9c2786c063b1e2f8c4eb970d66cf8a0c4877cba86e49e2";
+        assert_eq!(world("https://backend.accounts.teamofsilicons.com", "spacestation"), hosted);
+        for (accounts, app) in [
+            ("https://backend.accounts.example", "spacestation"),
+            ("http://localhost:9000", "spacestation"),
+            ("https://backend.accounts.teamofsilicons.com", "another"),
+        ] {
+            assert_ne!(world(accounts, app), hosted, "{accounts} {app}");
+        }
     }
 }

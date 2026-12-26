@@ -1,5 +1,6 @@
 // The end of every public page: one last way in, then where everything else lives.
 import { ButtonLink } from "@teamofsilicons/silicon-ui/button-link";
+import { ACCOUNTS, APPS, SILICON_UI } from "../../lib/endpoints";
 import { Mark } from "../icons";
 import { GITHUB, OPEN } from "./pages";
 import styles from "./footer.module.css";
@@ -7,7 +8,7 @@ import styles from "./footer.module.css";
 const COLUMNS = [
   ["For you", [["Personal", "/personal"], ["Power users", "/poweruser"], ["Enterprise", "/enterprise"], ["Developers", "/developers"]]],
   ["Build", [["Docs", "/docs"], ["HTTP API", "/docs/api"], ["Rust package", "/docs/rust"], ["GitHub", GITHUB], ["llms.txt", "/llms.txt"]]],
-  ["Team of Silicons", [["Silicon Accounts", "https://accounts.teamofsilicons.com"], ["Silicon Apps", "https://apps.teamofsilicons.com"], ["Silicon UI", "https://ui.teamofsilicons.com"], ["Inspirations", "/inspirations"]]],
+  ["Team of Silicons", [["Silicon Accounts", ACCOUNTS], ["Silicon Apps", APPS], ["Silicon UI", SILICON_UI], ["Inspirations", "/inspirations"]]],
 ] as const;
 
 export function Closing({ title, action = "Open Space Station", href = OPEN }: { title: string; action?: string; href?: string }) {

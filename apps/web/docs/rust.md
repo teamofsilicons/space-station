@@ -284,7 +284,7 @@ that wants the conventions:
 
 | | |
 |---|---|
-| `default_url()` | `$SPACE_STATION_URL`, else the public Space Station |
+| `default_url()` | `$SILICON_SPACESTATION_BACKEND_URL`, else the saved setting, else the public Space Station |
 | `default_home()` | `$SILICON_HOME/.space-station`, else `$SPACE_STATION_HOME`, else `~/.space-station` — the shared base for the spool, its lock and its socket. The CLI stores credentials below `accounts/<server-hash>/<profile>/` |
 
 The URL defaults to the *public* host, so point it at a local stack explicitly rather than by

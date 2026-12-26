@@ -1,15 +1,16 @@
 # HTTP API
 
-Everything is under `/api`. JSON in, JSON out. Errors are
+Everything is under `https://backend.spacestation.teamofsilicons.com/api`. JSON in, JSON out. Errors are
 `{"error": {"code": "snake_case", "message": "…"}}` — branch on `code`.
 
 The [Rust package](/docs/rust) and [CLI](/docs/cli) wrap the management routes. This page also
 describes browser login and context handling for clients written in other languages.
 
-Authenticate with the `ss_session` cookie or `Authorization: Bearer` carrying a CLI session,
+Authenticate with the session cookie or `Authorization: Bearer` carrying a CLI session,
 `spacewindow-` access token or `apikey-` key. Silicon Accounts tokens are exchanged by the
 backend, not accepted directly as Space Station credentials. Mutating cookie requests and
-cookie WebSocket upgrades must carry a matching `Origin`.
+cookie WebSocket upgrades must carry the `Origin` of Space Station's own pages, the only ones whose
+scripts may call with the cookie.
 
 Every management route uses the authenticated account's UUID. Carbons and Silicons have the
 same management surface. Deletes return `204 No Content`.
@@ -23,13 +24,13 @@ returns `409 context_changed`; reload before continuing. The marker is not a cre
 | Route | Behavior |
 |---|---|
 | `GET /auth/login?next=/` | Starts Carbon sign-in through Silicon Accounts with PKCE and sealed callback state. `next` must be an app path |
-| `GET /auth/login?display=popup&attempt_id={uuid}` | Popup variant. Verified callback sends only `{type:"spacestation:login",attempt_id,status}` to the exact app-origin opener |
+| `GET /auth/login?display=popup&attempt_id={uuid}` | Popup variant. The verified callback ends at the site's `/signed-in.html`, which sends only `{type:"spacestation:login",attempt_id,status}` to the page that opened it |
 | `GET /auth/login?cli={port}&state={nonce}` | Carbon terminal flow. Callback redirects a one-time handoff to `http://127.0.0.1:{port}/?code=…&state=…`; redeem it at `/auth/session` |
 | `GET /auth/callback?code=&state=` | Exchanges an authorization code, verifies the account and creates a browser session or CLI handoff |
 | `POST /auth/session` | `{slt}` exchanges a single-use Silicon Accounts token; `{code,state}` redeems a CLI handoff. Returns `{session_token,expires_at}` and identity details |
-| `POST /auth/session` with `{slt,browser:true,identity_kind:"silicon"}` | Same-origin Silicon browser sign-in. Sets persistent HTTP-only cookies; no session credential is returned to JavaScript |
+| `POST /auth/session` with `{slt,browser:true,identity_kind:"silicon"}` | Silicon browser sign-in, from Space Station's own pages. Sets persistent HTTP-only cookies; no session credential is returned to JavaScript |
 | `GET /auth/contexts` | `[{context_id,actor,uuid,expires_at,selected}]`: saved browser accounts |
-| `POST /auth/context` | `{context_id}` selects a saved session. Requires same origin and the current context marker; reload afterward |
+| `POST /auth/context` | `{context_id}` selects a saved session. Only from Space Station's own pages; reload afterward |
 | `POST /auth/logout` | Ends only the selected session. Other saved browser or terminal sessions stay available |
 | `GET /me` | `{id,uuid,kind,app,context_id,expires_at}`. UUID is stable; `id` is the display handle. `app` is the UI origin |
 | `POST /accounts/webhook` | Signed Silicon Accounts events; integration endpoint, not a client management route |
@@ -55,16 +56,21 @@ JSON string — `cursor`, `event_ts_ms`, `registered_ts_ms`, and any `count()`, 
 
 ## Sending records
 
-`POST /ingest` needs no credential but each record's table key, which can only write.
+`POST /ingest` needs no credential but each record's table key, which can only write. Send what you have
+as one batch, of any tables: a hundred records in one request cost little more than one.
 
 ```sh
-curl https://spacestation.teamofsilicons.com/api/ingest -H 'content-type: application/json' -d '{
+curl https://backend.spacestation.teamofsilicons.com/api/ingest -H 'content-type: application/json' -d '{
   "batch_id": "7f3a1c22-9b40-4d2e-9a1e-0f5c3b8e6d11",
   "contexts": [{"app": {"name": "shop", "version": "4.12.0"}, "host": {"name": "web-3"}}],
   "records": [{
     "key": "table-orders-…",
     "metadata": {"record_id": "0d0c6a54-5a4e-4a43-8f0e-2f6f0f6f9a11", "event_ts_ms": 1725000000000, "context": 0},
     "record": {"id": "A-1", "amount": 9.5}
+  }, {
+    "key": "table-refunds-…",
+    "metadata": {"record_id": "6b1c2f0e-7f7d-4b52-9c39-5b0a3c7d8e22", "event_ts_ms": 1725000001000, "context": 0},
+    "record": {"id": "A-1", "reason": "too small"}
   }]
 }'
 ```
@@ -136,4 +142,13 @@ Everything else answers `401 unauthorized` to an API key.
 The mission-control socket authenticates with the cookie or an `sscli-` / `spacewindow-` bearer
 — API keys cannot open it. A closed socket with code `4401` means the
 credential was refused, `4403` no access; both mean *this credential, this actor*, so reconnecting
-with the same one will not help.
+with the same one will not help. After any other code, such as `1012` when a server is replaced, connect and
+subscribe again, after a pause that grows and is not the same for everybody.
+
+To show new records, subscribe to their table and query when a `trigger` arrives, instead of asking every few seconds:
+
+```
+→ {"type": "subscribe", "id": "orders", "triggers": [{"table": "orders"}]}
+← {"type": "subscribed", "id": "orders", "watermarks": {"orders": 130}}
+← {"type": "trigger", "id": "orders"}
+```

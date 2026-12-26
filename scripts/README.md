@@ -17,7 +17,7 @@ What developers run by hand and GitHub's workflows run for them. Nothing here ru
 ## How they work
 
 `dev.py` starts Docker only when the database ports are not in use, creates its own database
-`space_station_local`, builds the backend and the CLI, starts both servers in the background, and waits until they
+`space_station_local`, builds the backend and the CLI, runs the backend's `migrate`, starts both servers in the background, and waits until they
 answer. It needs `SILICON_ACCOUNTS_APP_SECRET` in `.env`; see [development](../docs/DEVELOPING.md).
 
 `load.py` needs no Docker. It starts PostgreSQL, Redis and ClickHouse itself on ports 5439, 6390 and 8139 and the backend

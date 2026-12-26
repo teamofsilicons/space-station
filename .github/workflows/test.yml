@@ -2,6 +2,7 @@ name: test
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   # Runs everything: do this before a release.
@@ -22,7 +23,9 @@ env:
 
 jobs:
   # Which jobs have something to test: the files each one reads, except text (`*.md`).
+  # A draft is not tested; marking it ready is what starts this.
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

@@ -165,7 +165,7 @@ the same queries — only the credential differs.
 npm i -g @teamofsilicons/space-station
 mkdir orders-board && cd orders-board
 cat > .env <<'EOF'
-SPACE_STATION_URL=https://space.example.com
+SILICON_SPACESTATION_BACKEND_URL=https://space.example.com
 SPACE_STATION_ACCESS_TOKEN=spacewindow-…
 SPACE_STATION_WINDOW=win_…          # optional: seeds the page from a published window
 EOF

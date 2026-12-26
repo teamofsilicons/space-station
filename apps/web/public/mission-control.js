@@ -41,8 +41,8 @@
     return text;
   }
   /** One JSON round trip; an `{error: {code, message}}` reply becomes an Error carrying `code`. */
-  async function request(url, headers, body) {
-    const res = await fetch(url, { method: body ? "POST" : "GET", redirect: "error", headers: { ...headers, ...(body && { "content-type": "application/json" }) }, body: body && JSON.stringify(body) });
+  async function request(url, { headers, credentials }, body) {
+    const res = await fetch(url, { credentials, method: body ? "POST" : "GET", redirect: "error", headers: { ...headers, ...(body && { "content-type": "application/json" }) }, body: body && JSON.stringify(body) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw Object.assign(new Error(data.error?.message ?? `HTTP ${res.status}`), { code: data.error?.code ?? `http_${res.status}` });
     return data;
@@ -369,7 +369,7 @@
       opts.onError?.(e);
     };
     const failed = e => !closed && devError({ source: "host", message: e.message, detail: e.stack });
-    const call = (path, body) => request(api.base + path, api.headers, body);
+    const call = (path, body) => request(api.base + path, api, body);
     /** The renderer hears nothing until the processor is loaded, so every update carries the tools. */
     const update = () => tools && rend?.send({ type: "update", json, metadata: { ...meta }, tools });
     const wsSend = m => ws?.readyState === 1 && ws.send(JSON.stringify(m));
@@ -640,10 +640,11 @@
     const dir = path.resolve(f.dir ?? "."), envFile = path.join(dir, ".env");
     const dotenv = fs.existsSync(envFile) ? require("node:util").parseEnv(fs.readFileSync(envFile, "utf8")) : {};
     const setting = k => process.env[k] ?? dotenv[k];
-    const url = (setting("SPACE_STATION_URL") ?? "").replace(/\/$/, ""), token = setting("SPACE_STATION_ACCESS_TOKEN");
-    if (!url || !token) return fail(`${envFile} needs SPACE_STATION_URL and SPACE_STATION_ACCESS_TOKEN`);
+    const url = (setting("SILICON_SPACESTATION_BACKEND_URL") ?? "").replace(/\/$/, ""), token = setting("SPACE_STATION_ACCESS_TOKEN");
+    if (!url || !token) return fail(`${envFile} needs SILICON_SPACESTATION_BACKEND_URL and SPACE_STATION_ACCESS_TOKEN`);
+    if (!/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$))/.test(url)) return fail("SILICON_SPACESTATION_BACKEND_URL must be https, or this machine");
     const read = name => fs.readFileSync(path.join(dir, name), "utf8");
-    const post = (p, body) => request(`${url}/api${p}`, { authorization: `Bearer ${token}` }, body);
+    const post = (p, body) => request(`${url}/api${p}`, { headers: { authorization: `Bearer ${token}` } }, body);
     switch (f._[0] ?? "serve") {
       case "serve":
         return serve({ port: Number(f.port ?? 4747), dir, url, token, window: setting("SPACE_STATION_WINDOW") ?? null, read });

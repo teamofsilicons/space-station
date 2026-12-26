@@ -3,7 +3,7 @@ use super::{Kind, rename};
 use crate::{
     crypto,
     http::{ApiError, AppState},
-    notifications::engine,
+    news::{self, News},
 };
 use axum::{
     Router,
@@ -99,13 +99,13 @@ async fn receive(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         }
     }
     tx.commit().await?;
-    if let Some(uuid) = uuid {
-        state.accounts.forget(uuid);
-    }
+    let mut news: Vec<News> = uuid.map(News::Account).into_iter().collect();
     if moved {
         // A removed account's table keys stop taking records now, not when they are next looked up.
-        state.keys.forget_if(|_| true);
-        engine::changed();
+        news.extend([News::Keys, News::Notifications]);
+    }
+    if !news.is_empty() {
+        news::tell(&state, news).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

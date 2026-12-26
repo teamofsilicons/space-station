@@ -26,7 +26,7 @@ use crate::accounts::CACHE_TTL;
 use crate::cache::Cache;
 use crate::enrich::{Contexts, Meta};
 use crate::http::{ApiError, AppState, Json};
-use crate::live::WS_BUFFER;
+use crate::live::{WS_BUFFER, restart};
 use crate::store::now_ms;
 use crate::store::stage::Line;
 
@@ -106,16 +106,20 @@ async fn http_ingest(State(state): State<AppState>, Json(batch): Json<Box<RawVal
 }
 
 async fn upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.max_message_size(2 * BATCH_MAX)
-        .read_buffer_size(WS_BUFFER)
-        .write_buffer_size(WS_BUFFER)
-        .on_upgrade(move |socket| session(socket, state))
+    let hold = state.hold();
+    ws.max_message_size(2 * BATCH_MAX).read_buffer_size(WS_BUFFER).write_buffer_size(WS_BUFFER).on_upgrade(
+        async move |socket| {
+            session(socket, state).await;
+            drop(hold);
+        },
+    )
 }
 
 async fn session(mut socket: WebSocket, state: AppState) {
-    let mut stop = state.stop.clone();
+    let mut closing = state.closing.clone();
     loop {
-        let message = tokio::select! { m = socket.recv() => m, _ = stop.changed() => break };
+        // A batch that was read gets its answer; one that was not is sent again, to another copy.
+        let message = tokio::select! { m = socket.recv() => m, _ = closing.changed() => return restart(socket).await };
         let text = match message {
             Some(Ok(Message::Text(text))) => text,
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,

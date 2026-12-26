@@ -43,6 +43,11 @@ if [ "${1:-}" = --rollback ]; then
 fi
 
 mkdir -p "$bin"
+# The stores first, while the running version carries on: a migration only adds. One that fails ends
+# here, and nothing was changed.
+install -m 0755 "$release/space-station-backend" "$bin/space-station-backend.new"
+systemd-run --quiet --wait --pipe --collect --property=User=spacestation \
+  --property=EnvironmentFile=/etc/space-station/runtime.env "$bin/space-station-backend.new" migrate
 if [ -x "$bin/space-station-backend" ]; then cp -p "$bin/space-station-backend" "$bin/space-station-backend.previous"; fi
 if [ -f "$revision" ]; then cp -p "$revision" "$revision.previous"; fi
 if [ -f "$contract" ]; then cp -p "$contract" "$contract.previous"; else rm -f "$contract.previous"; fi

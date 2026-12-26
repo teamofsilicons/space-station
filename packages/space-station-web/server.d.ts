@@ -1,5 +1,5 @@
 export type CollectOptions = {
-  /** Space Station's address. Default `$SPACE_STATION_URL`, else the hosted one. */
+  /** Space Station's address, `https` or this machine. Default `$SILICON_SPACESTATION_BACKEND_URL`, else the hosted one. */
   url?: string;
   /** Table keys by the names the browser uses. They never leave the server. */
   tables: Record<string, string | undefined>;

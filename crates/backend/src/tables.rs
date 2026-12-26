@@ -17,7 +17,7 @@ use space_station_shared::secrets::{sha256_hex, table_key, valid_table_id};
 use crate::accounts::Identity;
 use crate::http::auth::Auth;
 use crate::http::{ApiError, AppState, Json, Path, Query};
-use crate::store::now_ms;
+use crate::news::{self, News};
 use crate::{access, activity, dev_errors, notifications};
 
 pub fn routes() -> Router<AppState> {
@@ -99,7 +99,7 @@ async fn create(
         return Err(ApiError::bad_request("invalid_table_id", "table ids are 1-50 lowercase letters or digits"));
     }
     access::validate(&body.access)?;
-    let (key, before) = (table_key(&body.id), now_ms());
+    let (key, before) = (table_key(&body.id), state.store.now_ms().await?);
     let insert = sqlx::query("INSERT INTO tables (org, id, key_hash, access, created_by) VALUES ($1, $2, $3, $4, $5)")
         .bind(&me.org)
         .bind(&body.id)
@@ -114,9 +114,9 @@ async fn create(
         }
         other => other?,
     };
-    access::forget(&state, &me.org);
+    news::tell(&state, vec![News::Tables(me.org.clone())]).await;
     // Whatever a deleted table with this id left behind, because its delete was lost or came too early.
-    tokio::spawn(drop_records(state.clone(), me.org.clone(), body.id, before, false));
+    state.spawn(drop_records(state.clone(), me.org.clone(), body.id, before, false));
     Ok((StatusCode::CREATED, Json(json!({"key": key}))))
 }
 
@@ -137,7 +137,7 @@ async fn update(
     let access = Value::from(access::with_actor(body.access, &me.id));
     let update = sqlx::query("UPDATE tables SET access = $3 WHERE org = $1 AND id = $2");
     update.bind(&me.org).bind(&table).bind(&access).execute(&state.store.pg).await?;
-    access::forget(&state, &me.org);
+    news::tell(&state, vec![News::Tables(me.org.clone())]).await;
     let totals = activity::totals(&state, &me.org).await?;
     Ok(Json(item(Row { access, ..row }, &totals)))
 }
@@ -153,8 +153,7 @@ async fn retire(State(state): State<AppState>, auth: Auth, Path(table): Path<Str
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found("table"));
     }
-    state.keys.forget(&row.key_hash);
-    access::forget(&state, &me.org);
+    news::tell(&state, vec![News::Key(row.key_hash), News::Tables(me.org.clone())]).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -173,8 +172,7 @@ async fn unretire(
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found("table"));
     }
-    state.keys.forget(&row.key_hash);
-    access::forget(&state, &me.org);
+    news::tell(&state, vec![News::Key(row.key_hash), News::Tables(me.org.clone())]).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -184,7 +182,7 @@ async fn rotate(State(state): State<AppState>, auth: Auth, Path(table): Path<Str
     let key = table_key(&table);
     let update = sqlx::query("UPDATE tables SET key_hash = $3, key_rotated_at = now() WHERE org = $1 AND id = $2");
     update.bind(&me.org).bind(&table).bind(sha256_hex(&key)).execute(&state.store.pg).await?;
-    state.keys.forget(&row.key_hash);
+    news::tell(&state, vec![News::Key(row.key_hash)]).await;
     Ok(Json(json!({"key": key})))
 }
 
@@ -201,23 +199,22 @@ async fn remove(State(state): State<AppState>, auth: Auth, Path(table): Path<Str
     }
     let paused = notifications::pause_readers(&mut tx, &me.org, &table).await?;
     // Nobody can take the id again before the commit, so a new table's records are all later than this.
-    let before = now_ms();
+    let before = state.store.now_ms().await?;
     tx.commit().await?;
-    state.keys.forget(&row.key_hash);
-    access::forget(&state, &me.org);
-    if paused > 0 {
-        notifications::engine::changed();
-    }
-    tokio::spawn(drop_records(state.clone(), me.org.clone(), table, before, true));
+    let mut news = vec![News::Key(row.key_hash), News::Tables(me.org.clone())];
+    news.extend((paused > 0).then_some(News::Notifications));
+    news::tell(&state, news).await;
+    state.spawn(drop_records(state.clone(), me.org.clone(), table, before, true));
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Deletes the records of `table` registered before the moment `before`, again and again until it
 /// works. The moment is fixed by whoever asks and never moves, so however late or often this runs, it
-/// spares a newer table with the same id: `registered_ts_ms` is stamped with the same clock when a
-/// record lands. A ClickHouse delete is a mutation, so nobody waits for it, and it asks first whether
-/// there is anything to delete. With `tell`, the first failure is a dev error for the account.
+/// spares a newer table with the same id: `registered_ts_ms` is stamped with the same clock,
+/// `Store::now_ms`, when a record lands. A ClickHouse delete is a mutation, so nobody waits for it, and
+/// it asks first whether there is anything to delete. With `tell`, the first failure is a dev error for the account.
 async fn drop_records(state: AppState, org: String, table: String, before: i64, mut tell: bool) {
+    let mut stop = state.stop.clone();
     let old = "FROM records WHERE org_id = {org:String} AND table_id = {table:String} \
                AND registered_ts_ms < {before:Int64}";
     let (any, delete) = (format!("SELECT 1 {old} LIMIT 1 FORMAT JSONEachRow"), format!("DELETE {old}"));
@@ -235,7 +232,7 @@ async fn drop_records(state: AppState, org: String, table: String, before: i64, 
         if std::mem::take(&mut tell) {
             dev_errors::insert(&state.store, &org, "tables", &table, &message, json!({})).await;
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::select! { _ = tokio::time::sleep(Duration::from_secs(60)) => {}, _ = stop.changed() => return }
     }
 }
 

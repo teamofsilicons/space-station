@@ -81,8 +81,3 @@ pub async fn visible_tables(state: &AppState, identity: &Identity) -> Result<Vec
     };
     state.visible.get(&identity.org, load).await
 }
-
-/// A table was created or its access changed: the account's cached visibility is stale.
-pub fn forget(state: &AppState, org: &str) {
-    state.visible.forget(org);
-}

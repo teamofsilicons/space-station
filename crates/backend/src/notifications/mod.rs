@@ -27,6 +27,7 @@ use crate::access::{self, Entry};
 use crate::accounts::{Identity, Kind};
 use crate::http::auth::Auth;
 use crate::http::{ApiError, AppState, Json, Path};
+use crate::news::{self, News};
 use crate::store::ChError;
 use crate::{query, sql};
 use cron::Cron;
@@ -201,17 +202,18 @@ async fn create(
     let recipients = body.recipients.unwrap_or_default();
     let def = validate(&state, me, body.def, &recipients).await?;
     let id = Uuid::new_v4();
+    let cursors = watermarks(&state, &me.org, &def).await?;
     let mut tx = state.store.pg.begin().await?;
     sqlx::query("INSERT INTO notifications (id, org, created_by, cursors) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(&me.org)
         .bind(&me.id)
-        .bind(watermarks(&state, &me.org, &def).await?)
+        .bind(cursors)
         .execute(&mut *tx)
         .await?;
     save(&mut tx, id, &def, recipients, &me.id, None).await?;
     tx.commit().await?;
-    engine::changed();
+    news::tell(&state, vec![News::Notifications]).await;
     Ok((StatusCode::CREATED, Json(one(&state, &auth, id).await?)))
 }
 
@@ -235,18 +237,18 @@ async fn update(
     let mut tx = state.store.pg.begin().await?;
     save(&mut tx, id, &def, recipients, &me.id, restart).await?;
     tx.commit().await?;
-    engine::changed();
+    news::tell(&state, vec![News::Notifications]).await;
     Ok(Json(one(&state, &auth, id).await?))
 }
 
 /// A notification takes its versions and its whole event history with it, by `ON DELETE CASCADE`.
 /// The `current_version` pointer into `notification_versions` needs no separate step: it is a
 /// `NO ACTION` foreign key, checked at the end of the statement, by which time the row that held
-/// the pointer is gone as well. `engine::changed()` retires its worker.
+/// the pointer is gone as well. `News::Notifications` retires its worker.
 async fn remove(State(state): State<AppState>, auth: Auth, Path(id): Id) -> Result<StatusCode, ApiError> {
     mine(&state, &auth, id).await?;
     sqlx::query("DELETE FROM notifications WHERE id = $1").bind(id).execute(&state.store.pg).await?;
-    engine::changed();
+    news::tell(&state, vec![News::Notifications]).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -347,7 +349,7 @@ async fn recipients(
         .bind(Value::from(recipients.clone()))
         .execute(&state.store.pg)
         .await?;
-    engine::changed();
+    news::tell(state, vec![News::Notifications]).await;
     Ok(Json(json!({"recipients": recipients})))
 }
 

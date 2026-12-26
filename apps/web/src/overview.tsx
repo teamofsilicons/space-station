@@ -1,10 +1,12 @@
 "use client";
 // How much is arriving, for every page that shows it: one period for the whole station, the activity
 // of its tables, and the charts of it, which are fetched after the numbers.
-import { useMemo } from "react";
+import { useContext, useEffect, useMemo } from "react";
 import { ApiError, type Activity } from "../lib/api";
-import { useApi } from "./data";
+import { changed, GAP, useApi } from "./data";
+import { connected, watch } from "./listen";
 import { store, useStore } from "./store";
+import { TabContext } from "./tab";
 import { later, Segmented } from "./ui";
 
 export const PERIODS = ["5m", "15m", "1h", "5h", "1d", "7d", "30d"] as const;
@@ -22,9 +24,23 @@ const period = store<Period>("1h");
 /** Which tables the Tables page lists; Home sends you there with the answer to its number. */
 export const showing = store<"active" | "quiet" | "retired">("active");
 
-export function useActivity() {
+/** More tables than this are asked about regularly instead of being watched one by one. */
+const WATCHED = 20;
+
+/** What is arriving. The backend says when records land in one of `ids`; in between the time moves on slowly. */
+export function useActivity(ids: string[] = []) {
   const chosen = useStore(period);
-  const activity = useApi<Activity>(`/tables/activity?window=${chosen}`, NAMED[chosen].ms <= 36e5 ? 2000 : 10_000);
+  const path = `/tables/activity?window=${chosen}`;
+  const close = NAMED[chosen].ms <= 36e5;
+  const told = useStore(connected) && ids.length > 0 && ids.length <= WATCHED;
+  const activity = useApi<Activity>(path, !close ? 10_000 : told ? 15_000 : GAP);
+  const visible = useContext(TabContext)?.visible !== false;
+  const names = told && close && visible ? ids.join() : "";
+  useEffect(() => {
+    if (!names) return;
+    const watches = names.split(",").map((id) => watch(id, () => changed(path)));
+    return () => watches.forEach((stop) => stop());
+  }, [names, path]);
   return {
     ...activity,
     /** The period in words, as in "last hour", and its length. */

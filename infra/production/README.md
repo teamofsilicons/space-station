@@ -31,7 +31,7 @@ restricted by the backend, and processors and renderers run in separate sandboxe
 |---|---|
 | `template.py`, `stack.json` | The AWS stack, and the JSON it produces. Change the first and write the second again |
 | `deploy.py` | Builds the backend, uploads it, and installs it on the API host |
-| `install-backend.sh` | On the API host: swaps the executable, checks health, puts the old one back if it fails |
+| `install-backend.sh` | On the API host: runs `migrate`, swaps the executable, checks health, puts the old one back if it fails |
 | `setup-native.sh`, `configure-native.py`, `operations.py` | On both hosts: packages, configuration, services, logs, backups |
 | `ssm.py` | Runs a script on one host |
 | `verify-backup.sh` | Proves that the newest backup can be restored |
@@ -66,10 +66,11 @@ It goes into one release archive with this directory's host scripts, uploaded to
 bucket under `releases/<sha256>.tar.gz`. Each host downloads it, checks that digest, and unpacks it
 to `/opt/space-station/release`; nothing is compiled there.
 
-On the API host `install-backend.sh` keeps the running executable as
+On the API host `install-backend.sh` first runs the new executable's `migrate` while the old one serves, and ends there
+if that fails. Then it keeps the running executable as
 `/opt/space-station/bin/space-station-backend.previous`, installs the new one atomically, restarts
 `space-station.service` and waits up to a minute for `/api/health`. If the API is not healthy, it
-restores the previous executable only when it enforces the same Accounts contract. `--rollback` swaps that eligible executable back by hand. Schema migrations run at startup. The installer records `accounts-1` beside each binary and refuses to restore an IAM executable after cutover; repair a failed initial cutover with another Accounts build.
+restores the previous executable only when it enforces the same Accounts contract. `--rollback` swaps that eligible executable back by hand. The installer records `accounts-1` beside each binary and refuses to restore an IAM executable after cutover; repair a failed initial cutover with another Accounts build.
 
 `--setup` first runs `setup-native.sh` on each host, ClickHouse first: apt packages (PostgreSQL
 and Redis on the API host, ClickHouse from its LTS repository), `configure-native.py`
@@ -97,10 +98,10 @@ Do not put secrets in those scripts or print the runtime environment.
 
 For the frontend, run `npm --prefix apps/web run build`. Vercel uses `apps/web` as the project
 root. Upload only frontend source, public assets and project configuration: do not upload the
-repository's `.local`, environment files, Cargo targets or credentials. `next.config.ts` proxies
-`/api/*` (the Accounts webhook endpoint included) and sets the response headers; every non-public route serves the station.
-The browser connects directly to the API's WSS endpoint. Session and login cookies are Secure,
-HttpOnly and scoped to `spacestation.teamofsilicons.com`, so both application hosts share them.
+repository's `.local`, environment files, Cargo targets or credentials. Nothing at the
+page address leads to the API: browsers, programs, Accounts and its webhooks all call
+`backend.spacestation.teamofsilicons.com`. Session and login cookies are Secure, HttpOnly and
+belong to that host alone.
 
 ## Operations and recovery
 
@@ -143,9 +144,11 @@ records that have not yet reached ClickHouse.
 
 The app ID is `spacestation`, authored by `si:tos`. Manage catalog details and releases through `silicon-apps`; manage sign-in through Silicon Developer or `silicon-accounts app`.
 
-- Callback: `https://spacestation.teamofsilicons.com/api/auth/callback`.
-- Signed webhook: `https://spacestation.teamofsilicons.com/api/accounts/webhook`.
-- Runtime: `SILICON_ACCOUNTS_URL`, `SILICON_ACCOUNTS_APP_ID`, `SILICON_ACCOUNTS_APP_SECRET`, and `SILICON_ACCOUNTS_WEBHOOK_SECRET`.
+- Callback: `https://backend.spacestation.teamofsilicons.com/api/auth/callback`.
+- Signed webhook: `https://backend.spacestation.teamofsilicons.com/api/accounts/webhook`.
+- Runtime: `SILICON_ACCOUNTS_APP_ID`, `SILICON_ACCOUNTS_APP_SECRET`, and `SILICON_ACCOUNTS_WEBHOOK_SECRET`.
+
+`SS_ORIGIN` and `SILICON_ACCOUNTS_URL` are the names of 0.6 and earlier. The backend does not start with only those set: add `SILICON_SPACESTATION_URL` and `SILICON_ACCOUNTS_BACKEND_URL` to the secret beside them, and keep the old ones for as long as a rollback to such a version may be needed.
 
 Credentials live in AWS Secrets Manager and the root-readable runtime environment. After changing the secret, refresh that file before restarting the API. Do not print tokens or copy credentials into SSM command text. Use `silicon-accounts app webhook deliveries` to inspect delivery status and `app webhook replay --failed` to retry after a receiver repair.
 
@@ -154,6 +157,6 @@ Credentials live in AWS Secrets Manager and the root-readable runtime environmen
 - A new value in Secrets Manager does nothing by itself, and neither does a normal deploy. `deploy.py --setup` writes it
   to `/etc/space-station/runtime.env`.
 - `deploy.py` ships the checkout as it is. Uncommitted changes go too; the release is then marked `-dirty`.
-- Database migrations run when the new backend starts. `--rollback` changes the executable, not the database.
+- Database migrations run before the new backend starts. `--rollback` changes the executable, not the database.
 - `ssm.py` reads `.local/production-outputs.json`, which `deploy.py` writes, and must be run from the repository root.
 - A merge to `main` puts the website live, but never the backend.
