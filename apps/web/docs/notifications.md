@@ -22,7 +22,7 @@ webhook) and webhooks.
 | field | |
 |---|---|
 | `name`, `description` | shown in the list; `description` is optional, for the team |
-| `enabled` | `false` pauses it; turning it back on restarts from the current watermarks |
+| `enabled` | `false` pauses it; turning it back on restarts from the current watermarks. Deleting a table pauses the notifications that read it, with a dev error saying so |
 | `triggers` | an array of `{table, where?}` and/or `{schedule}` |
 | `sql` | must return `dedup_key`, `text`, `metadata` per row — see [SQL](/docs/sql) |
 | `delay` | how long after a trigger the SQL runs, so tables it joins have time to fill. Default `2s`, at most `1h` |

@@ -3,6 +3,7 @@
 //! Tables tab polls, and the delete that takes the records with it.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
@@ -16,7 +17,8 @@ use space_station_shared::secrets::{sha256_hex, table_key, valid_table_id};
 use crate::accounts::Identity;
 use crate::http::auth::Auth;
 use crate::http::{ApiError, AppState, Json, Path, Query};
-use crate::{access, activity, dev_errors};
+use crate::store::now_ms;
+use crate::{access, activity, dev_errors, notifications};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -97,7 +99,7 @@ async fn create(
         return Err(ApiError::bad_request("invalid_table_id", "table ids are 1-50 lowercase letters or digits"));
     }
     access::validate(&body.access)?;
-    let key = table_key(&body.id);
+    let (key, before) = (table_key(&body.id), now_ms());
     let insert = sqlx::query("INSERT INTO tables (org, id, key_hash, access, created_by) VALUES ($1, $2, $3, $4, $5)")
         .bind(&me.org)
         .bind(&body.id)
@@ -113,6 +115,8 @@ async fn create(
         other => other?,
     };
     access::forget(&state, &me.org);
+    // Whatever a deleted table with this id left behind, because its delete was lost or came too early.
+    tokio::spawn(drop_records(state.clone(), me.org.clone(), body.id, before, false));
     Ok((StatusCode::CREATED, Json(json!({"key": key}))))
 }
 
@@ -185,31 +189,54 @@ async fn rotate(State(state): State<AppState>, auth: Auth, Path(table): Path<Str
 }
 
 /// The definition goes now — so the id is free to reuse at once and the key stops resolving —
-/// and the records follow on ClickHouse's own clock.
+/// and the notifications that read the table pause with it; the records follow on ClickHouse's own
+/// clock.
 async fn remove(State(state): State<AppState>, auth: Auth, Path(table): Path<String>) -> Result<StatusCode, ApiError> {
     let me = auth.actor()?;
     let row = mine(&state, me, &table).await?;
-    sqlx::query("DELETE FROM tables WHERE org = $1 AND id = $2")
-        .bind(&me.org)
-        .bind(&table)
-        .execute(&state.store.pg)
-        .await?;
+    let mut tx = state.store.pg.begin().await?;
+    let delete = sqlx::query("DELETE FROM tables WHERE org = $1 AND id = $2");
+    if delete.bind(&me.org).bind(&table).execute(&mut *tx).await?.rows_affected() == 0 {
+        return Err(ApiError::not_found("table")); // someone else was quicker, and the id may be in use again
+    }
+    let paused = notifications::pause_readers(&mut tx, &me.org, &table).await?;
+    // Nobody can take the id again before the commit, so a new table's records are all later than this.
+    let before = now_ms();
+    tx.commit().await?;
     state.keys.forget(&row.key_hash);
     access::forget(&state, &me.org);
-    drop_records(state.clone(), me.org.clone(), table);
+    if paused > 0 {
+        notifications::engine::changed();
+    }
+    tokio::spawn(drop_records(state.clone(), me.org.clone(), table, before, true));
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `DELETE FROM records` for a dropped table. A ClickHouse delete is a mutation, so nobody waits
-/// for it; a failure becomes a dev error for the account rather than silence.
-fn drop_records(state: AppState, org: String, table: String) {
-    tokio::spawn(async move {
-        let sql = "DELETE FROM records WHERE org_id = {org:String} AND table_id = {table:String}";
-        if let Err(e) = state.store.ch.query_admin(sql, &[("org", &org), ("table", &table)]).await {
-            let message = format!("the records of table {table} were not deleted: {e}");
+/// Deletes the records of `table` registered before the moment `before`, again and again until it
+/// works. The moment is fixed by whoever asks and never moves, so however late or often this runs, it
+/// spares a newer table with the same id: `registered_ts_ms` is stamped with the same clock when a
+/// record lands. A ClickHouse delete is a mutation, so nobody waits for it, and it asks first whether
+/// there is anything to delete. With `tell`, the first failure is a dev error for the account.
+async fn drop_records(state: AppState, org: String, table: String, before: i64, mut tell: bool) {
+    let old = "FROM records WHERE org_id = {org:String} AND table_id = {table:String} \
+               AND registered_ts_ms < {before:Int64}";
+    let (any, delete) = (format!("SELECT 1 {old} LIMIT 1 FORMAT JSONEachRow"), format!("DELETE {old}"));
+    let (ch, before) = (&state.store.ch, before.to_string());
+    let params: [(&str, &str); 3] = [("org", &org), ("table", &table), ("before", &before)];
+    loop {
+        let failed = match ch.query_admin(&any, &params).await {
+            Ok(found) if found.is_empty() => return,
+            Ok(_) => ch.query_admin(&delete, &params).await,
+            failed => failed,
+        };
+        let Err(e) = failed else { return };
+        let message = format!("the old records of table {table} are not deleted yet, trying again every minute: {e}");
+        tracing::warn!("{org}: {message}");
+        if std::mem::take(&mut tell) {
             dev_errors::insert(&state.store, &org, "tables", &table, &message, json!({})).await;
         }
-    });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
 }
 
 /// `{tables, records, top: [{id, records}], avg_lag_ms}` over the visible tables; `top` counts

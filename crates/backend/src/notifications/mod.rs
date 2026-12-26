@@ -99,6 +99,12 @@ impl Def {
             Trigger::Table { .. } => None,
         })
     }
+
+    /// Whether a trigger or the sql reads `table`.
+    fn reads(&self, table: &str) -> bool {
+        let triggers = self.tables().map(|(table, where_)| sql::trigger_plan(table, where_, &|_| true));
+        triggers.chain([sql::plan(&self.sql, &|_| true)]).flatten().any(|plan| plan.tables().contains(table))
+    }
 }
 
 /// `^[0-9]+(ms|s|m|h|d)$` as milliseconds; `None` for anything else, overflow included.
@@ -353,6 +359,20 @@ pub async fn forget_recipient(tx: &mut PgConnection, org: &str, entry: &str) -> 
     Ok(sqlx::query(sql).bind(org).bind(entry).execute(tx).await?.rows_affected())
 }
 
+/// Pauses every notification in `org` that reads `table`, which is being deleted, and says why in the
+/// dev errors. Returns how many; the caller rebuilds the engine when there are any.
+pub async fn pause_readers(tx: &mut PgConnection, org: &str, table: &str) -> sqlx::Result<u64> {
+    let sql = "SELECT n.id, v.def FROM notifications n JOIN notification_versions v ON v.id = n.current_version \
+               WHERE n.org = $1 AND n.enabled";
+    let on: Vec<(Uuid, Value)> = sqlx::query_as(sql).bind(org).fetch_all(&mut *tx).await?;
+    let reads = |def: &Value| Def::deserialize(def).is_ok_and(|def| def.reads(table));
+    let readers: Vec<Uuid> = on.iter().filter(|(_, def)| reads(def)).map(|(id, _)| *id).collect();
+    let sql = "WITH paused AS (UPDATE notifications SET enabled = false WHERE id = ANY($2) RETURNING id) \
+               INSERT INTO dev_errors (org, source, ref, message) SELECT $1, 'notification', id::text, $3 FROM paused";
+    let why = format!("paused: table {table} was deleted");
+    Ok(sqlx::query(sql).bind(org).bind(readers).bind(why).execute(tx).await?.rows_affected())
+}
+
 /// Runs the sql now over `(cursors, watermark]` and moves nothing: what the test button, the CLI
 /// and `space-station-dev notify` show. Org-scoped, exactly as the engine will run it.
 async fn test(State(state): State<AppState>, auth: Auth, Path(id): Id) -> Result<Json<Value>, ApiError> {
@@ -469,5 +489,23 @@ fn recipient_in(entry: &str, saver: &str) -> bool {
         Entry::Actor(actor) => actor == saver,
         Entry::Webhook(id) => !id.is_empty(),
         Entry::Tag(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_definition_reads_the_tables_of_its_triggers_and_its_sql() {
+        let def: Def = serde_json::from_value(json!({
+            "name": "n",
+            "triggers": [{"table": "a", "where": "record.x IN (SELECT record.x FROM b)"}, {"schedule": "* * * * *"}],
+            "sql": "WITH d AS (SELECT 1 FROM c) SELECT * FROM d",
+        }))
+        .unwrap();
+        for (table, reads) in [("a", true), ("b", true), ("c", true), ("d", false), ("x", false)] {
+            assert_eq!(def.reads(table), reads, "{table}");
+        }
     }
 }

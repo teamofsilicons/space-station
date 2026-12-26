@@ -501,6 +501,15 @@ Engine (runs under the engine lease):
   recipient that no longer exists; `DELETE /silicon-webhook` removes the caller's
   delivery webhook the same way (a notification that still names `@si:bot` then records a
   `dev_errors` row at delivery, exactly as if none had ever been set).
+- `DELETE /tables/{id}` **pauses every notification that reads the table**, in a trigger, its `where` or
+  its `sql`, in the same transaction, with a `dev_errors` row saying why. The table's records follow in
+  the background: those registered before the moment of the delete, tried every minute until it works,
+  with a `dev_errors` row for the first failure. A restart ends the tries, so `POST /tables` does the
+  same for what was registered before it, with a line in the log only. The moment is fixed once per
+  request and `registered_ts_ms` comes from the same clock, so neither touches a record of a newer table
+  with the same id. Not covered: a record still in `staging` when its table is deleted gets its time only
+  when it lands, so if the id is taken again before that, it stays in the new table; and so does what is
+  left when a restart ends the tries of `POST /tables`.
 - `POST …/notifications/{id}/test` runs the sql now over `(cursors, watermark]` without advancing
   and returns `{rows, error?, last_trigger_at | null}`.
 
