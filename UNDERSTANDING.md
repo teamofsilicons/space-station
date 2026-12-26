@@ -28,6 +28,6 @@ The browser package captures what happens in a page (views, clicks, errors, spee
 
 ## Implementation principles
 
-Use Rust for the backend, CLI, and main library; Next.js with Silicon UI's React components for the frontend; PostgreSQL, ClickHouse, and Redis for storage. Prefer synchronous APIs for straightforward client work and asynchronous event-driven code for the server. Keep code small, preserve trust-boundary validation and error handling, and validate the real flows before publishing. GitHub runs the automated tests on every pull request and on `main`; they do not cover the browser app, so try a change there by hand.
+Use Rust for the backend, CLI, and main library; Next.js with Silicon UI's React components for the frontend; PostgreSQL, ClickHouse, and Redis for storage. Prefer synchronous APIs for straightforward client work and asynchronous event-driven code for the server. Keep code small, preserve trust-boundary validation and error handling, and validate the real flows before publishing. On every pull request and on `main`, GitHub runs the automated tests of what changed, and all of them when started by hand before a release; they do not cover the browser app, so try a change there by hand.
 
 Deploy the native backend on AWS and frontend on Vercel. Publish libraries and native packages. Credentials never enter source control or frontend bundles.

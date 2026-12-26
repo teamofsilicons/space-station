@@ -23,7 +23,7 @@ answer. It needs `SILICON_ACCOUNTS_APP_SECRET` in `.env`; see [development](../d
 `load.py` needs no Docker. It starts PostgreSQL, Redis and ClickHouse itself on ports 5439, 6390 and 8139 and the backend
 on 8189, so it can run beside the development stack. `run` uses the generator in `crates/backend/examples/load.rs` and
 prints throughput, delays and what each server used. `check.py` uses the same stack;
-[the test workflow](../.github/workflows/test.yml) runs it on Linux for every pull request.
+[the test workflow](../.github/workflows/test.yml) runs it on Linux when the server or these two scripts change.
 
 A release is built by [the GitHub workflow](../.github/workflows/release.yml) when a `v*` tag is pushed: it builds on six
 systems, runs `package-cli-release.py`, signs the checksums and creates the GitHub release. The remaining steps are in
