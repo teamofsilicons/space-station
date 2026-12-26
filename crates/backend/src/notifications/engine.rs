@@ -7,16 +7,17 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use space_station_shared::limits::DEDUP_KEY_MAX;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, sleep_until};
 use uuid::Uuid;
 
 use super::cron::Cron;
-use super::{Def, deliver, duration_ms};
-use crate::http::AppState;
+use super::{Def, SHAPE, deliver, duration_ms};
+use crate::http::{ApiError, AppState};
 use crate::query::Restrict;
 use crate::{dev_errors, query, sql};
 
@@ -28,6 +29,11 @@ const TOO_MUCH: [&str; 3] = [ONE_ANSWER, "TIMEOUT_EXCEEDED", "MEMORY_LIMIT_EXCEE
 const ONE_ANSWER: &str = "TOO_MANY_ROWS_OR_BYTES";
 /// How long a worker with nothing armed sleeps before looking again.
 const IDLE: Duration = Duration::from_secs(3600);
+/// How long after a run that a store failed the same run is made again.
+const AGAIN: Duration = Duration::from_secs(60);
+/// Runs that store at once. Each keeps a Postgres connection until it is done, and requests need
+/// the rest of the pool.
+static STORING: Semaphore = Semaphore::const_new(8);
 
 pub fn changed() {
     CHANGED.notify_one();
@@ -130,15 +136,18 @@ async fn work(state: AppState, mut job: Job, mut leaving: watch::Receiver<()>) {
     let delay = Duration::from_millis(duration_ms(&job.def.delay).unwrap_or(2_000));
     let mut armed = behind(&state, &job).await.then(|| Instant::now() + delay);
     let mut cron = next_cron(&job);
+    let mut failing = false;
     loop {
         let cron_at = cron.map(|at| Instant::now() + (at - Utc::now()).to_std().unwrap_or_default());
         let wake = [armed, cron_at].into_iter().flatten().min().unwrap_or_else(|| Instant::now() + IDLE);
         tokio::select! {
             _ = leaving.changed() => return,
-            Some(_) = hits.recv() => armed = armed.or_else(|| Some(Instant::now() + delay)),
+            // A hit brings forward a run that is made again later.
+            Some(_) = hits.recv() => armed = armed.into_iter().chain([Instant::now() + delay]).min(),
             _ = sleep_until(wake) => {
                 let due = |at: &Instant| *at <= Instant::now();
                 let (scheduled, armed_now) = (cron_at.as_ref().is_some_and(due), armed.as_ref().is_some_and(due));
+                let before = job.last_cron_at;
                 if scheduled {
                     job.last_cron_at = Some(Utc::now());
                     cron = next_cron(&job);
@@ -147,9 +156,26 @@ async fn work(state: AppState, mut job: Job, mut leaving: watch::Receiver<()>) {
                     armed = None;
                 }
                 if scheduled || armed_now {
-                    // A schedule reads the whole table; a table trigger reads only its delta.
-                    if run(&state, &mut job, scheduled).await {
-                        armed = Some(Instant::now());
+                    // A schedule reads the whole table; a table trigger reads only its delta. Made
+                    // again, a run is of the same kind.
+                    match run(&state, &mut job, scheduled).await {
+                        Ok(more) => {
+                            failing = false;
+                            armed = armed.or(more.then(Instant::now));
+                        }
+                        Err(e) => {
+                            // A worker that was asked to leave has a successor, which starts over.
+                            if leaving.has_changed().is_ok() && !std::mem::replace(&mut failing, true) {
+                                let message = format!("{}; trying again every minute", e.message);
+                                report(&state, &job, &message, json!({"code": e.code})).await;
+                            }
+                            if scheduled {
+                                job.last_cron_at = before;
+                                cron = cron.into_iter().chain([Utc::now() + AGAIN]).min();
+                            } else {
+                                armed = Some(Instant::now() + AGAIN);
+                            }
+                        }
                     }
                 }
             }
@@ -158,16 +184,17 @@ async fn work(state: AppState, mut job: Job, mut leaving: watch::Receiver<()>) {
 }
 
 /// Did anything the triggers care about land while this worker was away? The same probe the
-/// trigger fan-out runs after a flush, over `(cursor, watermark]`.
+/// trigger fan-out runs after a flush, over `(cursor, watermark]`. No answer means maybe: a run
+/// that finds nothing costs less than an event nobody hears of.
 async fn behind(state: &AppState, job: &Job) -> bool {
     for (table, where_) in job.def.tables() {
-        let to = state.store.watermarks.get(&job.org, table).await.unwrap_or(0);
+        let Ok(to) = state.store.watermarks.get(&job.org, table).await else { return true };
         let from = job.cursors.get(table).copied().unwrap_or(0);
         if to <= from {
             continue;
         }
         let Ok(sql) = sql::trigger_sql(&job.org, table, where_, from, to) else { continue };
-        if state.store.ch.query_org(&job.org, &sql).await.is_ok_and(|rows| !rows.is_empty()) {
+        if !state.store.ch.query_org(&job.org, &sql).await.is_ok_and(|rows| rows.is_empty()) {
             return true;
         }
     }
@@ -186,12 +213,13 @@ pub fn restrict(def: &Def, cursors: &BTreeMap<String, u64>) -> BTreeMap<String, 
     def.tables().map(|(t, _)| (t.to_owned(), Restrict { from: cursors.get(t).copied(), to: None })).collect()
 }
 
-/// One run: the sql over the delta (or over everything, for a schedule), every good row through
-/// the cooldown and out, then the cursors move to the watermarks the query echoed. A bad row is
-/// a dev error and nothing else — the cursors still move, or every later run would meet it again.
-/// A delta that is too much for one query is read in parts, each a run of its own; `true` asks for
-/// the next. A record too big for any answer is reported and passed over.
-async fn run(state: &AppState, job: &mut Job, whole: bool) -> bool {
+/// One run: the sql over the delta (or over everything, for a schedule), then every good row through
+/// the cooldown and the cursors to the watermarks the query echoed, stored as one, and out. A bad
+/// row is a dev error and nothing else — the cursors still move, or every later run would meet it
+/// again. A delta that is too much for one query is read in parts, each a run of its own; `true`
+/// asks for the next. A record too big for any answer is reported and passed over. An error is a
+/// store that is away or busy: nothing moved, and the same run may well succeed later.
+async fn run(state: &AppState, job: &mut Job, whole: bool) -> Result<bool, ApiError> {
     let (mut delta, mut widest, mut more) = (BTreeMap::new(), 0, false);
     for (table, _) in job.def.tables().filter(|_| !whole) {
         let from = job.cursors.get(table).copied().unwrap_or(0);
@@ -201,51 +229,72 @@ async fn run(state: &AppState, job: &mut Job, whole: bool) -> bool {
         (widest, more) = (widest.max(to.saturating_sub(from)), more || to < end);
         delta.insert(table.to_owned(), Restrict { from: Some(from), to: Some(to) });
     }
+    let (mut cursors, mut good, mut bad, mut skipped) = (job.cursors.clone(), Vec::new(), Vec::new(), false);
     match query::run(state, &job.org, None, &job.def.sql, &delta).await {
         Err(e) if widest > 1 && TOO_MUCH.iter().any(|m| e.message.contains(m)) => {
             job.span = widest / 2;
-            return true;
+            return Ok(true);
+        }
+        Err(e) if e.status.is_server_error() => return Err(e),
+        Err(e) if widest == 1 && e.message.contains(ONE_ANSWER) => {
+            cursors.extend(delta.into_iter().filter_map(|(table, read)| Some((table, read.to?))));
+            bad.push((e.message, json!({"code": e.code})));
+            skipped = true;
         }
         Err(e) => {
             report(state, job, &e.message, json!({"code": e.code})).await;
-            if widest != 1 || !e.message.contains(ONE_ANSWER) {
-                return false;
-            }
-            job.cursors.extend(delta.into_iter().filter_map(|(table, read)| Some((table, read.to?))));
-            // Twice in a row, and it is the sql that is too big, whatever the record.
-            more &= !std::mem::replace(&mut job.skipped, true);
+            return Ok(false);
         }
         Ok(result) => {
-            let rows: Vec<Value> = serde_json::from_str(result.rows.get()).unwrap_or_default();
-            for row in &rows {
-                match event(row) {
-                    Some((dedup_key, text, metadata)) => fire(state, job, dedup_key, text, metadata).await,
-                    None => report(state, job, "a row is not {dedup_key, text, metadata}", row.clone()).await,
+            for row in serde_json::from_str::<Vec<&RawValue>>(result.rows.get()).unwrap_or_default() {
+                // One nested too deep to be read is null, and so a bad row.
+                let row: Value = row.get().parse().unwrap_or_default();
+                match fault(&row) {
+                    None => good.push(row),
+                    Some(why) => bad.push((why.to_owned(), row)),
                 }
             }
-            job.cursors.extend(result.watermarks);
-            (job.span, job.skipped) = (job.span.saturating_mul(2), false);
+            cursors.extend(result.watermarks);
+            job.span = job.span.saturating_mul(2);
         }
     }
-    let sql = "UPDATE notifications SET cursors = $2, last_cron_at = $3 WHERE id = $1";
-    let saved = sqlx::query(sql).bind(job.id).bind(json!(job.cursors)).bind(job.last_cron_at);
-    if let Err(e) = saved.execute(&state.store.pg).await {
-        tracing::warn!("notification {} could not save its cursors: {e}", job.id);
+    let frames = store(state, job, &good, &cursors).await?;
+    job.cursors = cursors;
+    // Twice in a row, and it is the sql that is too big, whatever the record.
+    more &= !(std::mem::replace(&mut job.skipped, skipped) && skipped);
+    for frame in &frames {
+        state.hub.notify(&job.org, &job.recipients, frame);
     }
-    more
+    if !frames.is_empty() {
+        deliver::waiting();
+    }
+    for (message, detail) in bad {
+        report(state, job, &message, detail).await;
+    }
+    Ok(more)
 }
 
-/// A row the sql returned, as an event: `{dedup_key: a non-empty string of at most 256 bytes,
-/// text: a string, metadata: an object}`. Anything else is a bad row.
-fn event(row: &Value) -> Option<(&str, &str, &Value)> {
-    let key = row.get("dedup_key")?.as_str().filter(|k| !k.is_empty() && k.len() <= DEDUP_KEY_MAX)?;
-    let metadata = row.get("metadata").filter(|m| m.is_object())?;
-    Some((key, row.get("text")?.as_str()?, metadata))
+/// Why a row the sql returned is not an event: `{dedup_key: a non-empty string of at most 256 bytes,
+/// text: a string, metadata: an object}`, with nothing in them that Postgres cannot store.
+fn fault(row: &Value) -> Option<&'static str> {
+    let keyed = row["dedup_key"].as_str().is_some_and(|k| !k.is_empty() && k.len() <= DEDUP_KEY_MAX);
+    if !keyed || !row["text"].is_string() || !row["metadata"].is_object() {
+        return Some("a row is not {dedup_key, text, metadata}");
+    }
+    let lossy = SHAPE.iter().any(|column| dev_errors::storable(&row[column]) != row[column]);
+    lossy.then_some("a row holds a NUL character, which cannot be stored")
 }
 
-/// The cooldown and the webhook deliveries, in one statement: the event is delivered only if this
-/// INSERT inserted it.
-async fn fire(state: &AppState, job: &Job, dedup_key: &str, text: &str, metadata: &Value) {
+/// What a run leaves in Postgres, all of it or nothing, so that one made again repeats nothing: its
+/// events, their deliveries and the cursors. The cooldown and the webhook deliveries are one
+/// statement: the event is delivered only if this INSERT inserted it. Returns the frames of those
+/// that were.
+async fn store(
+    state: &AppState,
+    job: &Job,
+    rows: &[Value],
+    cursors: &BTreeMap<String, u64>,
+) -> sqlx::Result<Vec<Value>> {
     let insert = "WITH event AS (INSERT INTO notification_events (notification, org, dedup_key, text, metadata) \
                   SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS (SELECT 1 FROM notification_events \
                   WHERE notification = $1 AND dedup_key = $3 AND created_at > now() - $6::interval) \
@@ -255,29 +304,63 @@ async fn fire(state: &AppState, job: &Job, dedup_key: &str, text: &str, metadata
                   SELECT id, created_at FROM event";
     let (actors, ids) = deliver::webhooks_of(&job.recipients);
     let cooldown = format!("{} milliseconds", duration_ms(&job.def.cooldown).unwrap_or(600_000));
-    let stored = sqlx::query_as(insert)
-        .bind(job.id)
-        .bind(&job.org)
-        .bind(dedup_key)
-        .bind(text)
-        .bind(metadata)
-        .bind(cooldown)
-        .bind(actors)
-        .bind(ids)
-        .fetch_optional(&state.store.pg)
-        .await;
-    let event: Option<(i64, DateTime<Utc>)> = match stored {
-        Ok(event) => event,
-        Err(e) => return tracing::warn!("notification {} could not store an event: {e}", job.id),
-    };
-    let Some((event_id, fired_at)) = event else { return };
-    let frame = json!({"type": "notification", "event_id": event_id, "notification": job.id, "name": job.def.name,
-                       "dedup_key": dedup_key, "text": text, "metadata": metadata, "fired_at": fired_at});
-    state.hub.notify(&job.org, &job.recipients, &frame);
-    deliver::waiting();
+    let mut frames = Vec::new();
+    let _turn = STORING.acquire().await;
+    let mut tx = state.store.pg.begin().await?;
+    for row in rows {
+        let (dedup_key, text, metadata) = (&row["dedup_key"], &row["text"], &row["metadata"]);
+        let event: Option<(i64, DateTime<Utc>)> = sqlx::query_as(insert)
+            .bind(job.id)
+            .bind(&job.org)
+            .bind(dedup_key.as_str())
+            .bind(text.as_str())
+            .bind(metadata)
+            .bind(&cooldown)
+            .bind(&actors)
+            .bind(&ids)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some((event_id, fired_at)) = event else { continue };
+        frames.push(json!({"type": "notification", "event_id": event_id, "notification": job.id,
+                           "name": job.def.name, "dedup_key": dedup_key, "text": text, "metadata": metadata,
+                           "fired_at": fired_at}));
+    }
+    let sql = "UPDATE notifications SET cursors = $2, last_cron_at = $3 WHERE id = $1";
+    sqlx::query(sql).bind(job.id).bind(json!(cursors)).bind(job.last_cron_at).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(frames)
 }
 
 /// Whatever went wrong, for the account's dev errors: `source` is `notification`, `ref` is its id.
 async fn report(state: &AppState, job: &Job, message: &str, detail: Value) {
     dev_errors::insert(&state.store, &job.org, "notification", &job.id.to_string(), message, detail).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_is_an_event_only_if_postgres_can_hold_it() {
+        let row =
+            |key: &str, text: &str, metadata: Value| json!({"dedup_key": key, "text": text, "metadata": metadata});
+        let more = json!({"dedup_key": "a", "text": "", "metadata": {}, "more": "\0"});
+        for good in [more, row("a", r"\u0000 and \0", json!({"a": [1, "é"]}))] {
+            assert_eq!(fault(&good), None, "{good}");
+        }
+        let bad = [
+            row("", "", json!({})),
+            row(&"a".repeat(DEDUP_KEY_MAX + 1), "", json!({})),
+            row("a", "", json!("a")),
+            json!({"dedup_key": 1, "text": "", "metadata": {}}),
+            Value::Null,
+            row("a\0", "", json!({})),
+            row("a", "\0", json!({})),
+            row("a", "", json!({"a": [{"b": "\0"}]})),
+            row("a", "", json!({"\0": 1})),
+        ];
+        for bad in bad {
+            assert!(fault(&bad).is_some(), "{bad}");
+        }
+    }
 }

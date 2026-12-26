@@ -4,7 +4,7 @@
     python3 scripts/check.py                    # builds this checkout
     python3 scripts/check.py --binary PATH      # or checks a server you have
 
-Starts the private stack of scripts/load.py, runs every check and prints a table. About two minutes.
+Starts the private stack of scripts/load.py, runs every check and prints a table. About four minutes.
 """
 import argparse, concurrent.futures, http.server, json, os, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 
@@ -34,9 +34,9 @@ def ingest(*entries):
     return call("POST", "/ingest", {"batch_id": str(uuid.uuid4()), "records": entries})
 
 
-def notification(app, table, sql, where=None, recipients=()):
-    trigger = {"table": table, **({"where": where} if where else {})}
-    definition = {"name": "check", "triggers": [trigger], "sql": sql, "delay": "1ms", "cooldown": "1ms"}
+def notification(app, table, sql, where=None, recipients=(), schedule=None):
+    triggers = [{"table": table, **({"where": where} if where else {})}, *([{"schedule": schedule}] if schedule else [])]
+    definition = {"name": "check", "triggers": triggers, "sql": sql, "delay": "1ms", "cooldown": "1ms"}
     code, made = call("POST", "/notifications", {"def": definition, "recipients": list(recipients)}, app)
     assert code == 201, made
     return made["id"]
@@ -44,6 +44,10 @@ def notification(app, table, sql, where=None, recipients=()):
 
 def events(app, id):
     return call("GET", f"/notifications/{id}/events", app=app)[1]
+
+
+def errors(app, ref):
+    return [e["message"] for e in call("GET", "/dev-errors", app=app)[1] if e["ref"] == ref]
 
 
 def until(check, seconds):
@@ -119,8 +123,46 @@ def backlog():
     ingest(entry(app["keys"][0], {"n": 99, "size": 1000}))
     until(lambda: any(e["dedup_key"] == "99" for e in events(app, id)), 10)
     seen = sorted(int(e["dedup_key"]) for e in events(app, id))
-    told = [e for e in call("GET", "/dev-errors", app=app)[1] if e["ref"] == id]
+    told = errors(app, id)
     return seen == [n for n in range(25) if n != 12] + [99] and len(told) == 1, f"{len(seen)} of 25 events, {len(told)} dev errors for the one no answer can hold"
+
+
+def stored():
+    """What could not be stored is stored a minute later, once; a row that never can be is reported."""
+    app = APPS[8]
+    ingest(*[entry(app["keys"][4], {"n": n}) for n in range(3)])  # metrics
+    count = lambda: call("POST", "/query", {"sql": "SELECT toFloat64(count()) AS n FROM metrics"}, app)[1].get("rows")
+    until(lambda: count() == [{"n": 3}], 10)
+    shape = "SELECT toString({}) AS dedup_key, {} AS text, map('a', 'b') AS metadata FROM {}"
+    delta = notification(app, "events", shape.format("record.n", "if(record.n::Int64 = 1, char(0), 'x')", "events"))
+    # The next minute that is at least five seconds away. Only the whole table has three records.
+    at = time.gmtime(time.time() + 65)
+    whole = notification(app, "metrics", shape.format("count()", "'x'", "metrics"), schedule=f"{at.tm_min} {at.tm_hour} * * *")
+    postgres(f"""CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE 'refused'; END $$;
+                 CREATE TRIGGER refuse BEFORE INSERT ON notification_events FOR EACH ROW
+                 WHEN (NEW.org = '{app['org']}' AND NEW.dedup_key IN ('2', '3')) EXECUTE FUNCTION refuse()""")
+    ingest(*[entry(app["keys"][0], {"n": n}) for n in range(3)])
+    until(lambda: errors(app, delta) and errors(app, whole), 75)
+    early = len(events(app, delta) + events(app, whole))
+    postgres("DROP TRIGGER refuse ON notification_events; DROP FUNCTION refuse()")
+    until(lambda: events(app, delta) and events(app, whole), 70)
+    time.sleep(2)
+    found = [sorted(e["dedup_key"] for e in events(app, id)) for id in (delta, whole)]
+    told = [sorted(message.split()[0] for message in errors(app, id)) for id in (delta, whole)]
+    good = (early, found, told) == (0, [["0", "2"], ["3"]], [["a", "database"], ["database"]])
+    return good, f"{early} events while refused, then {found}; dev errors {told}"
+
+
+def probe():
+    """What landed while a notification was reloaded is looked at even when its trigger cannot say."""
+    app = APPS[9]
+    id = notification(app, "events", SIMPLE, "throwIf(record.n::Int64 = 5) = 0")
+    ingest(entry(app["keys"][0], {"n": 5}))
+    until(lambda: errors(app, "events"), 10)
+    before = len(events(app, id))
+    notification(app, "errors", SIMPLE.replace("events", "errors"))  # any change reloads them all
+    took = until(lambda: events(app, id), 15)
+    return before == 0 and took is not None, f"{before} events before the reload, {len(events(app, id))} after it"
 
 
 class Receiver(http.server.BaseHTTPRequestHandler):
@@ -199,19 +241,18 @@ def main():
     for app in APPS:
         app["token"] = "spacewindow-" + uuid.uuid4().hex
         postgres(f"UPDATE access_tokens SET token_hash = encode(sha256('{app['token']}'), 'hex') WHERE org = '{app['org']}'")
-    # The first few leave each other alone; the rest restart the server or fill a store.
-    together, apart = [triggers, half, backlog], [keys, refused, memory, webhooks]
+    # Only the first few leave each other alone: the others reload the notifications, restart the server
+    # or fill a store.
+    groups = [triggers, half, backlog], [probe], [stored], [keys], [refused], [memory], [webhooks]
     results = {}
-    wanted = lambda checks: [c for c in checks if not args.only or c.__name__ in args.only]
     def one(check):
         try:
             results[check] = check(binary) if check is webhooks else check()
         except Exception as e:
             results[check] = False, f"{type(e).__name__}: {e}"
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        list(pool.map(one, wanted(together)))
-    for check in wanted(apart):
-        one(check)
+        for group in groups:
+            list(pool.map(one, [check for check in group if not args.only or check.__name__ in args.only]))
     for check, (ok, seen) in results.items():
         print(f"{'ok  ' if ok else 'FAIL'}  {check.__name__:9} {check.__doc__}\n                {seen}")
     sys.exit(not all(ok for ok, _ in results.values()))

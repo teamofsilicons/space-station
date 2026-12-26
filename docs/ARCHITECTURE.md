@@ -456,18 +456,22 @@ Engine (runs under the engine lease):
 - a table hit (via `triggers`) arms a timer at `now + delay` if none is armed for this
   notification; the worker is serial per notification; a hit during a run re-arms;
 - a run executes `sql` with `restrict {t: {from: cursors[t]}}` for every trigger table (the server
-  fills `to` with the watermark at run time) and on success advances `cursors` to the echoed
-  watermarks; a SQL error leaves cursors unchanged and writes `dev_errors`. A delta that is too much for
+  fills `to` with the watermark at run time) and on success stores its events, their deliveries and
+  `cursors` advanced to the echoed watermarks in one Postgres transaction, so a run made again repeats
+  nothing; frames go to the sockets after the commit, and at most eight runs store at once, which leaves
+  half of the connections to requests. A SQL error leaves cursors unchanged and writes `dev_errors`; so does
+  a store that is away or busy (any 5xx), but then the same kind of run is made again after 60 s, or at the
+  next hit, and only the first failure in a row is written. A delta that is too much for
   one query (rows, bytes, time or memory) is read in parts, halved until they fit; one record no answer can hold is a
   `dev_errors` row and passed over. Cron runs `sql`
   unrestricted. Docs: *with table triggers the sql sees only rows newer than the notification's
   cursors; use a schedule trigger for snapshot-style checks*;
 - on create, and on `enabled` false → true, `cursors` are reset to the current watermarks. On boot
   or lease acquisition every enabled notification of an active account owner whose cursors are below the watermarks is
-  checked over `(cursor, watermark]` and scheduled; a cron notification whose `last_cron_at`
-  skipped an occurrence runs once;
-- each row must be `{dedup_key: non-empty string ≤ 256 bytes, text: string, metadata: object}`;
-  anything else is a bad row (`dev_errors`, nothing sent). The **shape is also checked at save
+  checked over `(cursor, watermark]` and scheduled, also when that check fails; a cron notification whose
+  `last_cron_at` skipped an occurrence runs once;
+- each row must be `{dedup_key: non-empty string ≤ 256 bytes, text: string, metadata: object}` without
+  a NUL character, which Postgres cannot store; anything else is a bad row (`dev_errors`, nothing sent). The **shape is also checked at save
   time**: create and PUT plan the SQL and refuse a select list that cannot produce those
   three columns (`400 invalid_sql_shape`, naming any missing column), so a typo is an
   API error and not a silent stream of bad rows. Types are still only known at run time;
