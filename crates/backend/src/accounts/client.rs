@@ -10,7 +10,8 @@ use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::Value;
-use space_station_shared::endpoints;
+use space_station_shared::endpoints::{self, ACCOUNTS_BACKEND, ACCOUNTS_PAGES};
+use space_station_shared::secrets::sha256_hex;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
@@ -85,6 +86,13 @@ impl From<AccountsError> for ApiError {
         }
     }
 }
+/// Who issues the tokens, and to whom. The hosted Accounts goes by the address of its pages, its issuer,
+/// wherever its backend answers; any other one by its only address.
+fn world(accounts: &str, app: &str) -> String {
+    let issuer = if accounts == ACCOUNTS_BACKEND.default { ACCOUNTS_PAGES.default } else { accounts };
+    sha256_hex(&format!("{issuer}:{app}"))
+}
+
 impl Client {
     pub async fn connect(cfg: &Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         Ok(Self {
@@ -98,10 +106,7 @@ impl Client {
             secret: cfg.accounts_app_secret.clone(),
             turns: Semaphore::new(IN_FLIGHT),
             sign_in_page: Mutex::default(),
-            world: space_station_shared::secrets::sha256_hex(&format!(
-                "{}:{}",
-                cfg.accounts_backend_url, cfg.accounts_app_id
-            )),
+            world: world(&cfg.accounts_backend_url, &cfg.accounts_app_id),
             sessions: Cache::default(),
             tokens: Cache::default(),
         })
@@ -260,5 +265,24 @@ impl Client {
     }
     pub async fn revoke(&self, token: &str) -> Result<(), AccountsError> {
         self.request("/v1/oauth/revoke", &[("token", token)], None).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_belongs_to_an_accounts_and_not_to_where_it_answers() {
+        // What production has stored since before its backend had an address of its own.
+        let hosted = "34ca595ffc3685e89a9c2786c063b1e2f8c4eb970d66cf8a0c4877cba86e49e2";
+        assert_eq!(world("https://backend.accounts.teamofsilicons.com", "spacestation"), hosted);
+        for (accounts, app) in [
+            ("https://backend.accounts.example", "spacestation"),
+            ("http://localhost:9000", "spacestation"),
+            ("https://backend.accounts.teamofsilicons.com", "another"),
+        ] {
+            assert_ne!(world(accounts, app), hosted, "{accounts} {app}");
+        }
     }
 }

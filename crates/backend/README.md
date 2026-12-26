@@ -5,14 +5,19 @@ Last updated: 2026-12-26
 The Space Station server: one Rust program (axum on tokio) that answers everything under `/api`. The website, the
 `spacestation` command, the Rust library, the ingest daemons, running Space Windows and other sites' collector routes
 call it. Silicon Accounts calls its webhook. It is not published as a crate; production runs one prebuilt executable.
+Any number of copies can run beside each other; see [pods](../../deploy/pods/README.md).
 
 The reasons behind the design are in [the architecture](../../docs/ARCHITECTURE.md). This page says where things happen.
 
 ## How it works
 
-**Start.** `src/main.rs` reads the settings (`src/config.rs`) and calls `App::start` in `src/lib.rs`. That waits for
-PostgreSQL and Redis, runs the numbered SQL files in `migrations/`, prepares ClickHouse, takes the engine lease, and
-serves. On Ctrl-C or SIGTERM it finishes the flush in progress and gives the lease back.
+**Start.** `src/main.rs` reads the settings (`src/config.rs`) and runs one of two commands. `migrate` runs the numbered
+SQL files in `migrations/` and prepares ClickHouse, once before an update. `serve`, also without a command, calls
+`App::start` in `src/lib.rs`: that waits for PostgreSQL and Redis, checks that `migrate` ran, competes for the engine
+lease, and serves. On SIGTERM it finishes what is in progress, gives the lease back and tells open sockets to connect again.
+
+**Several copies.** `news.rs` tells all of them what one did: records landed, an event for open sockets, a changed
+notification, a credential that is over. Only the copy with the lease flushes and runs notifications.
 
 **A record comes in** (`/ws/ingest` from daemons, `POST /ingest` from web servers):
 
@@ -35,7 +40,8 @@ encrypted. `accounts/client.rs` is the only code that calls Accounts.
 
 ## Routes
 
-All under `/api`. There is no OpenAPI file; requests and answers are described in [the HTTP docs](../../apps/web/docs/api.md).
+All under `/api`, except `/healthz` (the program runs) and `/readyz` (PostgreSQL and Redis answer, and it is not
+stopping). There is no OpenAPI file; requests and answers are described in [the HTTP docs](../../apps/web/docs/api.md).
 
 | Route | What it does | File in `src/` |
 |---|---|---|
@@ -59,13 +65,15 @@ All under `/api`. There is no OpenAPI file; requests and answers are described i
 python3 scripts/dev.py start                 # databases, backend on 8080 and website on 3000
 cargo test -p space-station-backend          # needs no database
 python3 scripts/check.py                     # a private server with real stores, about five minutes
+deploy/pods/two-copies.sh                    # two copies of the image, with Docker, about six minutes
 ```
 
 `examples/load.rs` is the load generator that `scripts/load.py` runs. See [the scripts](../../scripts/README.md).
 
 ## Settings
 
-`src/config.rs` is the only file that reads them: from the environment, else from `.env` in the working folder.
+`src/config.rs` is the only file that reads them: from the environment, and in a debug build also from `.env` in the
+working folder.
 [`.env.example`](../../.env.example) has working local values.
 
 | Name | Meaning |
@@ -75,6 +83,7 @@ python3 scripts/check.py                     # a private server with real stores
 | `SILICON_ACCOUNTS_BACKEND_URL` | The Silicon Accounts to use. Its sign-in page is read from there |
 | `SS_KEY` | 64 hex characters that encrypt stored tokens and webhook secrets. Losing it loses them |
 | `DATABASE_URL`, `REDIS_URL`, `CLICKHOUSE_URL` | The three stores |
+| `DATABASE_CONNECTIONS` | The most connections one copy has to PostgreSQL, 5 unless set |
 | `CLICKHOUSE_QUERY_PASSWORD` | Password the server gives the read-only user `ss_query` |
 | `SILICON_ACCOUNTS_APP_ID`, `_APP_SECRET`, `_WEBHOOK_SECRET` | This app at Silicon Accounts |
 | `SILICON_ACCOUNTS_WEBHOOK_SECRET_PREVIOUS` | The old webhook secret, while it is being replaced |
@@ -95,12 +104,12 @@ defaults are in `crates/shared/src/endpoints.rs`. `RUST_LOG` sets how much is lo
 ## Things that surprise people
 
 - Columns called `org` or `namespace` hold an account's partition, normally its UUID. There are no organizations.
-- Only one process flushes and sends notifications: the one that holds the lease. A second backend still takes records
-  and answers queries, which is how a deploy hands over.
+- Only one copy flushes and sends notifications: the one that holds the lease. The others still take records and
+  answer queries.
+- The server does not start before `migrate` ran for its version. It says so.
 - `/health` fails when ClickHouse is away, but records are still accepted and wait in Redis.
 - The ClickHouse database must exist and be named `space_station`. The server makes everything inside it.
-- Another Accounts address asks everybody to sign in again. Their tables and records stay.
+- Another Accounts (not another address of the hosted one) asks everybody to sign in again. Their tables and records stay.
 - The server does not start when only an old setting name is set, such as `SS_ORIGIN`. It says the new name.
 - Never edit an old migration. The server checks them against what was applied and will not start.
-- A signed-out session can work for up to 60 seconds if the notice from Accounts never arrived; an access token or API
-  key deleted through another process for up to 10 seconds.
+- A signed-out session can work for up to 60 seconds if the notice from Accounts never arrived.

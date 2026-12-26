@@ -25,7 +25,7 @@ Access lists and old creator handles remain stored as historical metadata. They 
 - API keys authorize account operations within their explicit scopes.
 - Browser and CLI sessions identify a Carbon or Silicon, with expiry set by Accounts.
 
-Resolved credentials are kept in process memory under their hash, so repeated use needs no PostgreSQL round trip; concurrent misses share one lookup. Rotation, deletion, logout, sign-out notices, removal and renames handled by a backend apply there at once. A session is otherwise trusted until its next check with Accounts (60 seconds), an access token or API key for 10 seconds; those bounds matter only for a notice that never arrived and for changes made by a second backend while a deploy hands over. Last use is recorded at most once a minute, after the request.
+Resolved credentials are kept in process memory under their hash, so repeated use needs no PostgreSQL round trip; concurrent misses share one lookup. Rotation, deletion, logout, sign-out notices, removal and renames apply at once in every copy of the backend (see News). A session is otherwise trusted until its next check with Accounts (60 seconds), an access token or API key for 10 seconds; those bounds matter only for a notice that never arrived. Last use is recorded at most once a minute, after the request.
 
 `SS_KEY` protects stored tokens and webhook secrets. Keep it stable across deployments. Accounts app and webhook credentials are backend-only `SILICON_ACCOUNTS_*` settings. See `.env.example` and [the migration procedure](ACCOUNTS-MIGRATION.md).
 
@@ -143,12 +143,38 @@ batches wait in the process, 256 MB of rows in Redis (`staging:bytes`) and 640 M
 held for up to 20 s, inside the daemon's 30 s ack timeout, and then refused, so what does not fit
 stays in the daemons' spools.
 
-**Engine lease.** Exactly one backend process runs the flusher and the notification engine: it
-holds `SET lease:engine NX PX 5000`, renewed every 2 s, and stops draining and firing the moment
-renewal fails. SIGTERM: stop accepting ingest batches, finish the in-flight flush, release the
-lease. Horizontal scaling is out of scope; the lease exists for deploys.
+**Several copies.** Any number of backend processes run beside each other, and any of them answers any
+request. What one keeps in memory is a copy of what a store has; what it must tell the others is news,
+and what only one may do at a time needs the lease.
 
-**What an operator sees** (`tracing` at `info`, stderr, `RUST_LOG` filters it; each line once, on
+**Engine lease.** One process at a time runs the flusher and the notification engine: it holds
+`SET lease:engine <term> NX PX 5000`, renewed every 2 s, and stops draining and firing the moment
+renewal fails. The term is a new uuid each time the lease is won. A process that was frozen for longer
+than its lease does not know that it lost it, so nothing relies on it knowing: the flush marker is
+written and given up by scripts that compare the term, and a notification run counts only if its row
+is still the one the run started from.
+
+**News** (`backend::news`). One Redis channel, `news`; every process listens, also to itself. A message is
+a JSON list of what happened: rows are queryable (`Flushed`), an event goes to the sockets of its recipients
+(`Fired`), a definition changed (`Notifications`), or something remembered is old (`Key`, `Keys`, `Tables`,
+`Session`, `Token`, `Account`). `Flushed` is published by the script that ends the flush. The rest is sent
+once its change is committed, and the process that made the change forgets before it answers.
+News is never the only place where something is written down, so none of it is repeated. Whoever may have missed some,
+because its connection was interrupted or a message could not be sent, hears `Anything`: it forgets all
+it remembers, loads the notifications again and pings every open subscription. A silent connection
+is asked every 10 s whether it still works.
+
+**One clock.** `registered_ts_ms` and every time compared with it come from Redis (`TIME`), whichever process asks;
+due times, cooldowns and handoffs from PostgreSQL (`now()`). The clocks of the machines only have to be about
+right, which matters for schedules and for the 60 seconds a session is trusted.
+
+**Stopping** (SIGTERM). At once: `/readyz` answers 503, no flush, run or webhook attempt begins, those in flight
+end, and the lease is released. For five more seconds requests are answered as ever, with `Connection: close`, so that
+whoever sends them here notices. Then no connection is accepted any more, requests in flight finish, and every
+socket is closed with `1012`, on which the clients connect again after a growing, uneven pause. After 25 seconds the process ends in any case.
+
+**What an operator sees** (`tracing` at `info`, on stdout, as text in a terminal and else one JSON object
+per line; `RUST_LOG` filters it; each line once, on
 the change): `space station listening on <addr>`; `engine lease acquired: this instance flushes
 and fires notifications` when this process becomes the holder — at boot or when it wins the lease
 back later, the same line; `engine lease lost: the flusher and the engine stop here` when a
@@ -162,9 +188,14 @@ ready, trying again in 4s: …`), retries (`flush failed, retrying: …`), a flu
 of memory; flushing 8192 KB at a time`), unparseable staging rows moved to `dead`, an ingest batch dropped without an ack, Accounts refusals; nothing at `info` or above
 ever carries a token, a key or a secret.
 
-**Starting up.** Postgres and Redis are waited for, however long they take; ClickHouse is not.
-While it is away the server listens, takes records in and keeps them in Redis; `/api/health`
-answers 503 until all three are there. Its bootstrap runs in the background until it succeeds.
+**Starting up.** The program has two commands. `migrate` waits for Postgres and ClickHouse, applies what is
+missing and ends; it runs once before an update, can be repeated, and only adds, because the version before still
+runs beside it. `serve`, also without a command, changes nothing: it refuses to start on a Postgres that
+is behind and says that `migrate` has to run. Postgres and Redis are waited for, however long they take; ClickHouse is not.
+While it is away the server takes records in and keeps them in Redis.
+
+`/healthz` answers as long as the program runs. `/readyz` asks Postgres and Redis, without which nothing can be
+taken in; neither ClickHouse nor Accounts being away makes a copy unready, or all would be at once. `/api/health` also asks ClickHouse.
 
 **Flusher** (`backend::store::flush`). As soon as records are staged, and at most once a second
 unless 16 MB wait: read the head of `staging`, build one `INSERT … FORMAT JSONEachRow`, assigning
@@ -172,11 +203,12 @@ unless 16 MB wait: read the head of `staging`, build one `INSERT … FORMAT JSON
 one read when this process takes the lease, at `watermark + 10000`, or 1 for a table ClickHouse
 holds no row for; until that read succeeds nothing is flushed and rows stay in Redis. Each drain
 gets a `flush_id` (uuid) reused on every retry; before the INSERT write
-`SET flushing {flush_id, n, now, marks}`, which with the untouched head of `staging` is enough to
+`SET flushing {flush_id, n, now, marks}`, if the lease is still held under the same term, which with the untouched head of `staging` is enough to
 build the same bytes again; send the INSERT with `insert_deduplication_token={flush_id}`; on
-success `LTRIM staging n -1`, `DEL flushing`, and broadcast every touched table's
+success, in one script and only if `flushing` still names this flush, `LTRIM staging n -1`, `DEL flushing`, and publish every touched table's
 `Flushed{org, table, from, to}` in one message. On boot or lease acquisition, if `flushing`
-exists, that flush goes first (ClickHouse drops a block it already has).
+exists, that flush goes first (ClickHouse drops a block it already has). ClickHouse remembers the last 10,000
+blocks for this, so that a process frozen in the middle of an INSERT adds nothing when it wakes up hours later.
 
 Connection and timeout errors retry the same flush every second. A flush ClickHouse has no memory
 for is tried three times, then, once a read shows none of it landed, given up for one half its
@@ -200,7 +232,7 @@ CREATE TABLE IF NOT EXISTS records (
   metadata         JSON,
   record           JSON
 ) ENGINE = MergeTree ORDER BY (org_id, table_id, event_ts_ms)
-  SETTINGS non_replicated_deduplication_window = 100;
+  SETTINGS non_replicated_deduplication_window = 10000;
 
 CREATE SETTINGS PROFILE IF NOT EXISTS ss_query SETTINGS
   readonly = 1 CONST, allow_ddl = 0 CONST, max_execution_time = 10 CONST,
@@ -218,7 +250,7 @@ Then the layout, statement by statement and best effort: each is idempotent, cha
 applies to new parts at once and to old ones as they merge.
 
 ```sql
-ALTER TABLE records MODIFY SETTING lightweight_mutation_projection_mode = 'rebuild',
+ALTER TABLE records MODIFY SETTING non_replicated_deduplication_window = 10000, lightweight_mutation_projection_mode = 'rebuild',
   min_bytes_for_wide_part = 134217728, max_parts_to_merge_at_once = 10,
   vertical_merge_algorithm_min_columns_to_activate = 1, vertical_merge_algorithm_min_rows_to_activate = 1,
   merge_max_dynamic_subcolumns_in_wide_part = 256, merge_max_dynamic_subcolumns_in_compact_part = 256;
@@ -339,7 +371,7 @@ window a second, however many ask.
 WS `/api/ws/mission-control` — auth decided at upgrade from the session cookie (with the
 Origin rule) or `Authorization: Bearer <spacewindow-…|sscli-…>`; the credential is re-validated when
 its 60 s cache entry expires at the next message; failure closes with `4401`; `4403` for no
-access. Liveness is protocol ping/pong (20 s).
+access; `1012` when this process stops and another one should be asked. Liveness is protocol ping/pong (20 s).
 
 ```
 → {"type":"subscribe","id":"sub1","triggers":[{"table":"orders","where":"record.price::Float64 > 5"}]}
@@ -458,11 +490,14 @@ Engine (runs under the engine lease):
 
 - a table hit (via `triggers`) arms a timer at `now + delay` if none is armed for this
   notification; the worker is serial per notification; a hit during a run re-arms;
+- a run counts once, whoever else believes to hold the lease: its transaction begins with an UPDATE of the
+  notification's row that matches only the version (`xmin`) the run was loaded with. If somebody ran it or edited
+  it meanwhile nothing is stored or sent, and the notifications are loaded again;
 - a run executes `sql` with `restrict {t: {from: cursors[t]}}` for every trigger table (the server
   fills `to` with the watermark at run time) and on success stores its events, their deliveries and
   `cursors` advanced to the echoed watermarks in one Postgres transaction, so a run made again repeats
-  nothing; frames go to the sockets after the commit, and at most eight runs store at once, which leaves
-  half of the connections to requests. A SQL error leaves cursors unchanged and writes `dev_errors`; so does
+  nothing; frames go to the sockets after the commit, and runs that store use at most half of
+  this process's connections (`DATABASE_CONNECTIONS`, 5); no request holds one while it waits for another. A SQL error leaves cursors unchanged and writes `dev_errors`, and a schedule waits for its next time; so does
   a store that is away or busy (any 5xx), but then the same kind of run is made again after 60 s, or at the
   next hit, and only the first failure in a row is written. A delta that is too much for
   one query (rows, bytes, time or memory) is read in parts, halved until they fit; one record no answer can hold is a
@@ -504,7 +539,7 @@ Engine (runs under the engine lease):
 - `DELETE /tables/{id}` **pauses every notification that reads the table**, in a trigger, its `where` or
   its `sql`, in the same transaction, with a `dev_errors` row saying why. The table's records follow in
   the background: those registered before the moment of the delete, tried every minute until it works,
-  with a `dev_errors` row for the first failure. A restart ends the tries, so `POST /tables` does the
+  with a `dev_errors` row for the first failure. Stopping ends the tries, so `POST /tables` does the
   same for what was registered before it, with a line in the log only. The moment is fixed once per
   request and `registered_ts_ms` comes from the same clock, so neither touches a record of a newer table
   with the same id. Not covered: a record still in `staging` when its table is deleted gets its time only
@@ -515,7 +550,7 @@ Engine (runs under the engine lease):
 
 ## HTTP API
 
-Every address is spelled out in one file per codebase, `crates/shared/src/endpoints.rs`, `apps/web/lib/endpoints.ts` and `packages/space-station-web/src/endpoints.js`, and is changed by a flag, else a variable, else a saved setting, without a new build. Programs and browsers call `backend.spacestation`; `spacestation` serves only pages, from Vercel, and the backend serves none. The backend calls Silicon Accounts at `SILICON_ACCOUNTS_BACKEND_URL` and reads where its sign-in page is from `/.well-known/openid-configuration` there. A session belongs to the Accounts address it was made with; another address asks for a new sign-in and is never sent an older token.
+Every address is spelled out in one file per codebase, `crates/shared/src/endpoints.rs`, `apps/web/lib/endpoints.ts` and `packages/space-station-web/src/endpoints.js`, and is changed by a flag, else a variable, else a saved setting, without a new build. Programs and browsers call `backend.spacestation`; `spacestation` serves only pages, from Vercel, and the backend serves none. The backend calls Silicon Accounts at `SILICON_ACCOUNTS_BACKEND_URL` and reads where its sign-in page is from `/.well-known/openid-configuration` there. A session belongs to the Accounts that issued it: the hosted one goes by its issuer, `https://accounts.teamofsilicons.com`, wherever its backend answers, any other by its address. Pointed at another Accounts, the backend asks for a new sign-in and never sends it an older token.
 
 Browser sessions are `__Host-` cookies of the backend's host. Cross-origin calls are allowed to exactly one address, `SILICON_SPACESTATION_URL`, and whatever changes something with a cookie must carry it as `Origin`.
 
@@ -531,7 +566,7 @@ Processor code runs without browser cookies or credentials. Renderer iframes rec
 
 ## Distribution and operation
 
-Silicon Apps distributes native CLI packages described by `apps.yaml` and owns package updates. `accounts --json` and `login status --json` expose the required discovery contract. The backend is a prebuilt native AWS service, and Vercel serves the frontend. See [release publishing](../infra/apps/README.md) and [production operations](../infra/production/README.md).
+Silicon Apps distributes native CLI packages described by `apps.yaml` and owns package updates. `accounts --json` and `login status --json` expose the required discovery contract. The backend is a prebuilt native AWS service, and Vercel serves the frontend. The same program also runs as a pod, from the `Dockerfile` with what `deploy/pod.yaml` lists; [two copies of it](../deploy/pods/README.md) are tested beside each other. See [release publishing](../infra/apps/README.md) and [production operations](../infra/production/README.md).
 
 Verification uses builds, live smoke checks, a few unit tests beside the code whose mistakes nobody would see, and `scripts/load.py`: a private stack with production's limits, seeded with ten applications, and a generator that plays their daemons and viewers. `scripts/check.py` starts that stack and checks what the server keeps doing when an account, a webhook or a store misbehaves.
 

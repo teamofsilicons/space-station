@@ -31,7 +31,7 @@ restricted by the backend, and processors and renderers run in separate sandboxe
 |---|---|
 | `template.py`, `stack.json` | The AWS stack, and the JSON it produces. Change the first and write the second again |
 | `deploy.py` | Builds the backend, uploads it, and installs it on the API host |
-| `install-backend.sh` | On the API host: swaps the executable, checks health, puts the old one back if it fails |
+| `install-backend.sh` | On the API host: runs `migrate`, swaps the executable, checks health, puts the old one back if it fails |
 | `setup-native.sh`, `configure-native.py`, `operations.py` | On both hosts: packages, configuration, services, logs, backups |
 | `ssm.py` | Runs a script on one host |
 | `verify-backup.sh` | Proves that the newest backup can be restored |
@@ -66,10 +66,11 @@ It goes into one release archive with this directory's host scripts, uploaded to
 bucket under `releases/<sha256>.tar.gz`. Each host downloads it, checks that digest, and unpacks it
 to `/opt/space-station/release`; nothing is compiled there.
 
-On the API host `install-backend.sh` keeps the running executable as
+On the API host `install-backend.sh` first runs the new executable's `migrate` while the old one serves, and ends there
+if that fails. Then it keeps the running executable as
 `/opt/space-station/bin/space-station-backend.previous`, installs the new one atomically, restarts
 `space-station.service` and waits up to a minute for `/api/health`. If the API is not healthy, it
-restores the previous executable only when it enforces the same Accounts contract. `--rollback` swaps that eligible executable back by hand. Schema migrations run at startup. The installer records `accounts-1` beside each binary and refuses to restore an IAM executable after cutover; repair a failed initial cutover with another Accounts build.
+restores the previous executable only when it enforces the same Accounts contract. `--rollback` swaps that eligible executable back by hand. The installer records `accounts-1` beside each binary and refuses to restore an IAM executable after cutover; repair a failed initial cutover with another Accounts build.
 
 `--setup` first runs `setup-native.sh` on each host, ClickHouse first: apt packages (PostgreSQL
 and Redis on the API host, ClickHouse from its LTS repository), `configure-native.py`
@@ -156,6 +157,6 @@ Credentials live in AWS Secrets Manager and the root-readable runtime environmen
 - A new value in Secrets Manager does nothing by itself, and neither does a normal deploy. `deploy.py --setup` writes it
   to `/etc/space-station/runtime.env`.
 - `deploy.py` ships the checkout as it is. Uncommitted changes go too; the release is then marked `-dirty`.
-- Database migrations run when the new backend starts. `--rollback` changes the executable, not the database.
+- Database migrations run before the new backend starts. `--rollback` changes the executable, not the database.
 - `ssm.py` reads `.local/production-outputs.json`, which `deploy.py` writes, and must be run from the repository root.
 - A merge to `main` puts the website live, but never the backend.

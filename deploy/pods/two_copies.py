@@ -9,15 +9,18 @@ import socket, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
 NAME = f"space-station-pods-{secrets.token_hex(3)}"
 STORES = {"postgres": "postgres:17-alpine", "redis": "valkey/valkey:8-alpine", "clickhouse": "clickhouse/clickhouse-server:26.8"}
+ACCOUNTS = "http://accounts.localhost:8080"
 LEASE = 5  # seconds a copy may say nothing before another one takes over
 
 
 # ---- the stand-in for Silicon Accounts, which also receives webhooks
 
 class StandIn(http.server.BaseHTTPRequestHandler):
-    """Whoever brings the token `slt-<handle>` is signed in as that silicon, until they sign out."""
+    """Whoever brings the token `slt/si:<handle>`, or `code/c:<handle>` from a browser, is signed in as that
+    account until they sign out. A POST to /hook... takes a webhook, but the first one to /hook/broken fails.
+    GET /hook shows the ids of the events so far, GET /hook/calls every such request as it was."""
     protocol_version = "HTTP/1.1"
-    accounts, live, got = {}, {}, []
+    uuids, live, calls = {}, {}, []
 
     def answer(self, status, body):
         body = json.dumps(body).encode()
@@ -28,27 +31,32 @@ class StandIn(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self.answer(200, StandIn.got)
+        if self.path == "/hook":
+            return self.answer(200, [call["headers"]["x-space-station-event-id"] for call in StandIn.calls])
+        self.answer(200, StandIn.calls if self.path == "/hook/calls" else {"authorization_endpoint": f"{ACCOUNTS}/authorize"})
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["content-length"])).decode()
-        if self.path == "/hook":
-            StandIn.got.append(self.headers["x-space-station-event-id"])
-            return self.answer(200, {})
+        if self.path.startswith("/hook"):
+            first = self.path not in [call["path"] for call in StandIn.calls]
+            headers = {name.lower(): value for name, value in self.headers.items()}
+            StandIn.calls.append({"path": self.path, "headers": headers, "body": body})
+            return self.answer(500 if first and self.path == "/hook/broken" else 200, {})
         form = dict(urllib.parse.parse_qsl(body))
-        token = form.get("slt") or form.get("refresh_token") or form.get("token")
-        handle = token.split("-", 1)[1]
+        token = form.get("slt") or form.get("code") or form.get("refresh_token") or form.get("token") or ""
+        _, slash, id = token.partition("/")
+        if not slash:
+            return self.answer(400, {"error": "invalid_grant"})
         if self.path.endswith("/revoke"):
-            StandIn.live[handle] = False
+            StandIn.live[id] = False
             return self.answer(200, {})
-        owner = StandIn.accounts.setdefault(handle, str(uuid.uuid4()))
+        owner, kind = StandIn.uuids.setdefault(id, str(uuid.uuid4())), "carbon" if id.startswith("c:") else "silicon"
         if self.path.endswith("/introspect"):
-            return self.answer(200, {"active": StandIn.live.get(handle, False), "sub": owner, "kind": "silicon",
+            return self.answer(200, {"active": StandIn.live.get(id, False), "sub": owner, "kind": kind,
                                      "exp": int(time.time()) + 900, "aud": "spacestation", "client_id": "spacestation"})
-        StandIn.live[handle] = True
-        self.answer(200, {"access_token": f"oat-{handle}", "refresh_token": f"ort-{handle}", "token_type": "Bearer",
-                          "expires_in": 900, "refresh_token_expires_at": "2099-01-01T00:00:00Z",
-                          "account": {"uuid": owner, "id": f"si:{handle}", "kind": "silicon"}})
+        StandIn.live[id] = True
+        self.answer(200, {"access_token": f"oat/{id}", "refresh_token": f"ort/{id}", "token_type": "Bearer", "expires_in": 900,
+                          "refresh_token_expires_at": "2099-01-01T00:00:00Z", "account": {"uuid": owner, "id": id, "kind": kind}})
 
     def log_message(self, *_):
         pass
@@ -99,9 +107,11 @@ class Copy:
     env = {"SILICON_SPACESTATION_URL": "http://localhost:3000", "SILICON_SPACESTATION_BACKEND_URL": "http://localhost:8080",
            "SS_KEY": secrets.token_hex(32), "DATABASE_URL": "postgres://dev:dev@postgres/space_station",
            "REDIS_URL": "redis://redis", "CLICKHOUSE_URL": "http://dev:dev@clickhouse:8123/space_station",
-           "CLICKHOUSE_QUERY_PASSWORD": "query", "SILICON_ACCOUNTS_BACKEND_URL": "http://accounts.localhost:8080",
+           "CLICKHOUSE_QUERY_PASSWORD": "query", "SILICON_ACCOUNTS_BACKEND_URL": ACCOUNTS,
            "SILICON_ACCOUNTS_APP_ID": "spacestation", "SILICON_ACCOUNTS_APP_SECRET": "stand-in",
            "SILICON_ACCOUNTS_WEBHOOK_SECRET": "stand-in-" * 4, "SS_ALLOW_PRIVATE_WEBHOOKS": "1"}
+
+    hosts = []
 
     def __init__(self, image, name):
         self.image, self.name, self.box = image, name, f"{NAME}-{name}"
@@ -110,7 +120,7 @@ class Copy:
     def options():
         accounts = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", f"{NAME}-accounts")
         settings = [part for item in Copy.env.items() for part in ("-e", "=".join(item))]
-        return ["--network", NAME, "--add-host", f"accounts.localhost:{accounts}", "--read-only", "--cap-drop", "ALL",
+        return ["--network", NAME, "--add-host", f"accounts.localhost:{accounts}", *Copy.hosts, "--read-only", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--memory", "256m", *settings]
 
     def start(self):
@@ -120,16 +130,21 @@ class Copy:
         self.port = port(self.name, 8080)
         until(self.ready, f"{self.name} is ready", 30)
 
-    def ask(self, method, path, body=None, token=None, timeout=30):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+    def ask(self, method, path, body=None, token=None, timeout=30, kept=None):
+        """`kept` holds one open connection per copy from one call to the next."""
+        connection = kept is not None and kept.pop(self.port, None)
+        connection = connection or http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             headers = {"content-type": "application/json", **({"authorization": f"Bearer {token}"} if token else {})}
             connection.request(method, path, None if body is None else json.dumps(body), headers)
             answer = connection.getresponse()
             text = answer.read()
+            if kept is not None:
+                kept[self.port], connection = connection, None
             return answer.status, json.loads(text) if text[:1] in (b"{", b"[") else text.decode()
         finally:
-            connection.close()
+            if connection:
+                connection.close()
 
     def api(self, method, path, body=None, token=None):
         status, answer = self.ask(method, f"/api{path}", body, token or TOKEN)
@@ -238,7 +253,7 @@ def redis(*args):
 
 def hooks():
     connection = http.client.HTTPConnection("127.0.0.1", port("accounts", 8080), timeout=5)
-    connection.request("GET", "/")
+    connection.request("GET", "/hook")
     return json.loads(connection.getresponse().read())
 
 
@@ -273,7 +288,7 @@ class Stream:
                 self.targets = [copy for copy, yes in zip(self.copies, pool.map(ready, self.copies)) if yes]
                 time.sleep(0.5)
 
-    def request(self, i, method, path, body):
+    def request(self, i, method, path, body, kept):
         while True:
             targets = self.targets
             if not targets:
@@ -281,7 +296,7 @@ class Stream:
                 continue
             copy = targets[i % len(targets)]
             try:
-                status, answer = copy.ask(method, path, body, TOKEN, timeout=3 if self.retry else 30)
+                status, answer = copy.ask(method, path, body, TOKEN, timeout=3 if self.retry else 30, kept=kept)
                 if status == 200:
                     return answer
                 why = f"{status} {answer}"
@@ -292,17 +307,19 @@ class Stream:
             i += 1
 
     def send(self, i):
+        kept = {}
         while self.on:
             batch = [record("stream", i) for _ in range(40)]
             i += 1
-            if self.request(i, "POST", "/api/ingest", {"batch_id": str(uuid.uuid4()), "records": batch}):
+            if self.request(i, "POST", "/api/ingest", {"batch_id": str(uuid.uuid4()), "records": batch}, kept):
                 self.sent += [r["metadata"]["record_id"] for r in batch]
+            time.sleep(0.05)
 
     def look(self):
-        i = 0
+        i, kept = 0, {}
         while self.on:
             i += 1
-            self.request(i, "POST", "/api/query", {"sql": "SELECT count() AS n FROM stream"})
+            self.request(i, "POST", "/api/query", {"sql": "SELECT count() AS n FROM stream"}, kept)
             time.sleep(0.1)
 
     def end(self):
@@ -328,13 +345,16 @@ SENT = []
 
 # ---- the checks
 
+def run(image, command):
+    return subprocess.run(["docker", "run", "--rm", *Copy.options(), image, command], capture_output=True, text=True, timeout=200)
+
+
 def migrated(image, one, two):
     """`serve` refuses a database that is not up to date and names the command; `migrate` can run twice."""
-    run = lambda command: subprocess.run(["docker", "run", "--rm", *Copy.options(), image, command], capture_output=True, text=True, timeout=200)
-    early = run("serve")
+    early = run(image, "serve")
     assert early.returncode == 1 and "run `migrate`" in early.stdout, early
     for _ in range(2):
-        done = run("migrate")
+        done = run(image, "migrate")
         assert done.returncode == 0, done.stdout + done.stderr
     one.start()
     two.start()
@@ -343,7 +363,7 @@ def migrated(image, one, two):
 def shared(one, two):
     """What one copy saves, the other has at once: sign-in, tables, records, and that something ended."""
     global TOKEN
-    status, me = one.ask("POST", "/api/auth/session", {"slt": "slt-pod"})
+    status, me = one.ask("POST", "/api/auth/session", {"slt": "slt/si:pod"})
     assert status == 200, me
     TOKEN = me["session_token"]
     assert two.api("GET", "/me") == one.api("GET", "/me")
@@ -360,7 +380,7 @@ def shared(one, two):
     one.api("POST", "/tables/short/retire")
     answer = two.api("POST", "/ingest", {"batch_id": str(uuid.uuid4()), "records": [record("short", 2)]})
     assert answer["rejected"], "a retired table took a record"
-    second = one.ask("POST", "/api/auth/session", {"slt": "slt-other"})[1]["session_token"]
+    second = one.ask("POST", "/api/auth/session", {"slt": "slt/si:other"})[1]["session_token"]
     assert two.ask("GET", "/api/me", token=second)[0] == 200
     assert one.ask("POST", "/api/auth/logout", token=second)[0] == 204
     assert two.ask("GET", "/api/me", token=second)[0] == 401, "signed out on one copy, still signed in on the other"
@@ -457,21 +477,50 @@ def anew(one, two):
         docker("kill", copy.box)
     for copy in (one, two):
         copy.start()
-    assert two.api("GET", "/me")["actor"], "signed out"
+    assert two.api("GET", "/me")["id"] == "si:pod"
     until(lambda: rows(two, "SELECT count() AS n FROM events") != before, "the last record before the end", 15)
     ingest(two, record("events", 99))
     until(lambda: [key for key, _ in events(id)] == ["98", "99"], f"both fire: {events(id)}", 20)
 
 
-def main(image):
+def remove(name):
+    boxes = docker("ps", "-aq", "--filter", f"name={name}-", check=False).split()
+    if boxes:
+        docker("rm", "-fv", *boxes, check=False)
+    docker("network", "rm", name, check=False)
+
+
+def moved(one, two):
+    """Accounts answers at another address: who was signed in with it stays so, on both copies. The session of
+    another Accounts is not used."""
+    psql = lambda sql: docker("exec", f"{NAME}-postgres", "psql", "-U", "dev", "-d", "space_station", "-tAc", sql)
+    foreign = one.ask("POST", "/api/auth/session", {"slt": "slt/si:foreign"})[1]["session_token"]
+    del Copy.env["SILICON_ACCOUNTS_BACKEND_URL"]  # the default from now on, but nobody answers there
+    Copy.hosts = ["--add-host", "backend.accounts.teamofsilicons.com:127.0.0.1"]
+    for copy in (one, two):
+        copy.start()
+    # What the version before stored, when Accounts and its pages had one address. Checked just now, so nobody asks.
+    world = hashlib.sha256(b"https://accounts.teamofsilicons.com:spacestation").hexdigest()
+    psql(f"UPDATE account_sessions SET world = '{world}', checked_at = now() WHERE id_hash = '{hashlib.sha256(TOKEN.encode()).hexdigest()}'")
+    for copy in (one, two):
+        assert copy.ask("GET", "/api/me", token=TOKEN)[0] == 200, "signed out by the new address"
+        assert copy.ask("GET", "/api/me", token=foreign)[0] == 401, "the session of another Accounts was used"
+
+
+def main(image, keep):
     one, two = Copy(image, "one"), Copy(image, "two")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    failed = False
+    failed = kept = False
     try:
         stores()
         until(lambda: docker("exec", f"{NAME}-postgres", "pg_isready", "-h", "127.0.0.1", "-U", "dev"), "PostgreSQL")
+        if keep:
+            migrated(image, one, two)
+            kept = True
+            url = lambda name: f"http://127.0.0.1:{port(name, 8080)}"
+            return print(json.dumps({"name": NAME, "one": url("one"), "two": url("two"), "accounts": url("accounts"), "env": Copy.env}))
         for check in (lambda: migrated(image, one, two), lambda: shared(one, two), lambda: live(one, two),
-                      lambda: frozen(one, two), lambda: stopped(one, two), lambda: anew(one, two)):
+                      lambda: frozen(one, two), lambda: stopped(one, two), lambda: anew(one, two), lambda: moved(one, two)):
             name = check.__code__.co_names[0]
             print(f"      {globals()[name].__doc__}")
             began = time.monotonic()
@@ -488,14 +537,14 @@ def main(image):
         if not isinstance(e, Exception):
             raise
     finally:
-        boxes = docker("ps", "-aq", "--filter", f"name={NAME}-", check=False).split()
-        if boxes:
-            docker("rm", "-fv", *boxes, check=False)
-        docker("network", "rm", NAME, check=False)
+        if not kept:
+            remove(NAME)
     sys.exit(failed)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "accounts":
         http.server.ThreadingHTTPServer(("", 8080), StandIn).serve_forever()
-    main(sys.argv[1])
+    if sys.argv[1] == "--remove":
+        sys.exit(remove(sys.argv[2]))
+    main(sys.argv[1], "--keep" in sys.argv)

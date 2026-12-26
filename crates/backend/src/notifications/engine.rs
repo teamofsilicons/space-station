@@ -155,7 +155,8 @@ async fn work(state: AppState, mut job: Job, mut leaving: watch::Receiver<()>) {
                 let (scheduled, armed_now) = (cron_at.as_ref().is_some_and(due), armed.as_ref().is_some_and(due));
                 let before = job.last_cron_at;
                 if scheduled {
-                    job.last_cron_at = Some(Utc::now());
+                    // Never before the time that is due, or a clock that was set back would find it due again.
+                    job.last_cron_at = cron.max(Some(Utc::now()));
                     cron = next_cron(&job);
                 }
                 if armed_now {
