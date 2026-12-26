@@ -25,12 +25,14 @@ Exercise table creation, recording, query, window rendering, notification delive
 
 ## Tests on GitHub
 
-[`test.yml`](../.github/workflows/test.yml) runs on every pull request and every push to `main`. Its jobs run side by side and hold no secrets:
+[`test.yml`](../.github/workflows/test.yml) runs on every pull request and every push to `main`. A first job, `changes`, looks at which files changed; only the jobs that read one of them run, side by side. None holds a secret:
 
-| Job | What it runs |
-|---|---|
-| `rust` | `cargo fmt --check`, `cargo test --workspace` and `infra/production/test_no_telemetry.py` on Linux |
-| `clients` | The tests of the shared crate, the library and the CLI on macOS and Windows, with Rust 1.89, the oldest they support |
-| `server` | `scripts/check.py`: the server against PostgreSQL 16, Redis 7 and ClickHouse 26.8, on ARM Linux as in production |
-| `website` | `npm run check` and `npm run build` in `apps/web` |
-| `packages` | `npm test` in both folders of `packages/` |
+| Job | What it runs | When one of these changed |
+|---|---|---|
+| `rust` | `cargo fmt --check`, `cargo test --workspace` and `infra/production/test_no_telemetry.py` on Linux | `crates`, `Cargo.*`, `rustfmt.toml`, `infra/production` |
+| `clients` | The tests of the shared crate, the library and the CLI on macOS and Windows, with Rust 1.89, the oldest they support | `crates/shared`, `crates/client`, `crates/cli`, `Cargo.*` |
+| `server` | `scripts/check.py`: the server against PostgreSQL 16, Redis 7 and ClickHouse 26.8, on ARM Linux as in production | `crates/shared`, `crates/backend`, `Cargo.*`, `scripts/check.py`, `scripts/load.py` |
+| `website` | `npm run check` and `npm run build` in `apps/web` | `apps/web`, the runtime in `packages/space-station` |
+| `packages` | `npm test` in the folder of `packages/` that changed | That folder |
+
+A change of text (`*.md`) runs nothing. A change of `test.yml` runs everything, and so does a forced push to `main`. Before a release, run everything by hand: `gh workflow run test.yml`. When a job starts to read a file from another folder, add that file to its list in `changes`.
